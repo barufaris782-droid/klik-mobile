@@ -58,6 +58,28 @@ class LocalState extends AsyncNotifier<Map<String, dynamic>> {
         }
       }
     }
+    // Import the captains' results with their team identities. Keep unsynced
+    // local results until the server has a result for the same match.
+    final activityIds = (j['activities'] as List).map((a) => (a as Map)['id']).toSet();
+    final results = Map<String, dynamic>.from(j['results'] as Map)
+      ..removeWhere((id, _) => !activityIds.contains(id));
+    final fixtures = Map<String, dynamic>.from(j['rankedMatches'] as Map? ?? {})
+      ..removeWhere((id, _) => !activityIds.contains(id));
+    final serverResults = syncData['results'] as Map? ?? {};
+    final serverFixtures = syncData['rankedMatches'] as Map? ?? {};
+    for (final entry in serverFixtures.entries) {
+      if (activityIds.contains(entry.key) &&
+          (!results.containsKey(entry.key) || serverResults.containsKey(entry.key))) {
+        fixtures[entry.key as String] = Map<String, dynamic>.from(entry.value as Map);
+      }
+    }
+    for (final entry in serverResults.entries) {
+      if (activityIds.contains(entry.key)) {
+        results[entry.key as String] = Map<String, dynamic>.from(entry.value as Map);
+      }
+    }
+    j['rankedMatches'] = fixtures;
+    j['results'] = results;
     if (syncData['friends'] is List) {
       j['friends'] = (syncData['friends'] as List).cast<String>().toSet().toList();
     }
@@ -131,36 +153,26 @@ class LocalState extends AsyncNotifier<Map<String, dynamic>> {
   Future<void> join(String id) =>
       change((j) => ActivityRules.join(j, id, DateTime.now()));
   Future<void> openCheckout(String id) async {
-    final api = ref.read(authApiClientProvider);
-    final serverOrder = await api.getCheckout(id);
+    ActivityRules.requireParticipant(state.requireValue);
+    final order = await ref.read(authApiClientProvider).getCheckout(id);
+    await change((j) => CheckoutRules.applyServer(j, id, order));
+  }
 
-    await change((j) {
-      CheckoutRules.open(j, id, DateTime.now());
-      if (serverOrder != null && serverOrder['reference'] != null) {
-        final existing = (j['checkoutPreviews'] as Map?)?[id] as Map?;
-        if (existing != null) {
-          existing['reference'] = serverOrder['reference'];
-          if (serverOrder['amount'] != null) {
-            existing['amount'] = serverOrder['amount'];
-          }
-          if (serverOrder['qrPayload'] != null) {
-            existing['qrPayload'] = serverOrder['qrPayload'];
-          }
-          if (serverOrder['expiresAt'] != null) {
-            existing['expiresAt'] = serverOrder['expiresAt'];
-          }
-        }
-      }
-    });
+  Future<void> refreshCheckout(String id, String reference) async {
+    ActivityRules.requireParticipant(state.requireValue);
+    final order = await ref.read(authApiClientProvider).checkPaymentStatus(reference);
+    await change((j) => CheckoutRules.applyServer(j, id, order, reference: reference));
   }
 
   Future<void> confirmCheckout(String id, String reference) async {
-    final api = ref.read(authApiClientProvider);
-    await api.confirmCheckout(reference);
-
-    await change((j) {
-      CheckoutRules.confirm(j, id, reference, DateTime.now());
-    });
+    ActivityRules.requireParticipant(state.requireValue);
+    final order = await ref.read(authApiClientProvider).confirmCheckout(reference);
+    await change((j) => CheckoutRules.applyServer(j, id, order, reference: reference));
+    if (order['status'] != 'paid') {
+      throw StateError(order['status'] == 'pending'
+          ? 'Pembayaran belum diterima Midtrans. Selesaikan pembayaran di Simulator Sandbox lalu periksa lagi.'
+          : 'Pembayaran ditutup. Buka pembayaran untuk membuat QR baru.');
+    }
   }
   Future<void> cancelCheckout(String id) =>
       change((j) => CheckoutRules.cancel(j, id));

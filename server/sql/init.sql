@@ -122,9 +122,12 @@ CREATE TABLE IF NOT EXISTS checkout_previews (
   user_id       INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   amount        INT NOT NULL CHECK (amount > 0 AND amount <= 100000000),
   status        VARCHAR(20) NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending','demo_confirmed','cancelled')),
+                CHECK (status IN ('pending','paid','demo_confirmed','cancelled','expired','failed')),
   created_at    TIMESTAMP DEFAULT NOW(),
-  expires_at    TIMESTAMP NOT NULL
+  expires_at    TIMESTAMP NOT NULL,
+  qr_payload TEXT,
+  qr_image_url TEXT,
+  payment_environment VARCHAR(10)
 );
 
 -- 11. FRIENDS (pertemanan antar pemain)

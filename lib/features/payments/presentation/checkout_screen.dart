@@ -10,8 +10,8 @@ import '../../../core/utils/formatters.dart';
 import '../../../data/models/checkout_preview.dart';
 import '../../../data/providers/local_state.dart';
 import '../../../shared/widgets/klik_ui.dart';
-import '../../auth/logic/session_provider.dart';
 import '../logic/checkout_rules.dart';
+import '../../events/logic/activity_rules.dart';
 
 class CheckoutScreen extends ConsumerStatefulWidget {
   const CheckoutScreen({required this.id, super.key});
@@ -20,51 +20,42 @@ class CheckoutScreen extends ConsumerStatefulWidget {
   ConsumerState<CheckoutScreen> createState() => _CheckoutScreenState();
 }
 
-class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
+class _CheckoutScreenState extends ConsumerState<CheckoutScreen> with WidgetsBindingObserver {
+  bool _foreground = true;
   Timer? _ticker;
   Timer? _statusPoller;
-  bool _opening = true, _busy = false;
+  bool _opening = true, _busy = false, _checking = false;
+  String? _statusError;
   String? _error;
   DateTime _now = DateTime.now();
   int _request = 0;
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() => _now = DateTime.now());
     });
-    // Polling status pembayaran setiap 2.5 detik
-    _statusPoller = Timer.periodic(const Duration(milliseconds: 2500), (_) {
+    // Polling status pembayaran setiap 5 detik
+    _statusPoller = Timer.periodic(const Duration(seconds: 5), (_) {
       _checkPaymentStatus();
     });
     WidgetsBinding.instance.addPostFrameCallback((_) => _open());
   }
 
   Future<void> _checkPaymentStatus() async {
-    if (!mounted || _opening || _busy) return;
+    if (!mounted || !_foreground || _opening || _busy || _checking) return;
+    final data = ref.read(localStateProvider).value;
+    if (data == null || ActivityRules.isAdmin(data) || (data['joined'] as List).contains(widget.id)) return;
+    final order = CheckoutRules.read(data, widget.id);
+    if (order == null || order.status != 'pending' || order.paymentEnvironment == null) return;
+    _checking = true;
     try {
-      final stateData = ref.read(localStateProvider).value;
-      if (stateData == null) return;
-      final orderMap = (stateData['checkoutPreviews'] as Map?)?[widget.id] as Map?;
-      final reference = orderMap?['reference'] as String?;
-
-      final api = ref.read(authApiClientProvider);
-      if (reference != null) {
-        final statusRes = await api.checkPaymentStatus(reference);
-        if (statusRes != null && statusRes['status'] == 'paid' && mounted) {
-          await ref.read(localStateProvider.notifier).confirmCheckout(widget.id, reference);
-          return;
-        }
-      }
-
-      final syncData = await api.fetchSync();
-      if (syncData != null && mounted) {
-        final joined = (syncData['joined'] as List?)?.cast<String>() ?? [];
-        if (joined.contains(widget.id)) {
-          await ref.read(localStateProvider.notifier).syncWithServer(syncData);
-        }
-      }
-    } catch (_) {}
+      await ref.read(localStateProvider.notifier).refreshCheckout(widget.id, order.reference);
+      if (mounted) setState(() => _statusError = null);
+    } catch (_) {
+      if (mounted) setState(() => _statusError = 'Status belum dapat diperiksa. Pemeriksaan akan dicoba kembali.');
+    } finally { _checking = false; }
   }
 
   @override
@@ -76,7 +67,14 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) _checkPaymentStatus();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
     _statusPoller?.cancel();
     super.dispose();
@@ -121,7 +119,6 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      await ref.read(localStateProvider.notifier).cancelCheckout(widget.id);
       if (!mounted) return;
       if (context.canPop()) {
         context.pop();
@@ -143,6 +140,12 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
   @override
   Widget build(BuildContext context) {
     final data = ref.watch(localStateProvider).requireValue;
+    if (ActivityRules.isAdmin(data)) {
+      return const KPage(
+        title: 'Pembayaran',
+        children: [EmptyState('Akses khusus pemain', 'Admin hanya dapat melihat kegiatan dan hasil pertandingan, tidak dapat bergabung.')],
+      );
+    }
     final found = activitiesOf(data).where((a) => a.id == widget.id);
     final joined = (data['joined'] as List).contains(widget.id);
     final order = CheckoutRules.read(data, widget.id);
@@ -330,13 +333,14 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                   color: const Color(0xFF2E7D32).withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(6),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                child: Wrap(
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Icon(Icons.verified_rounded, size: 14, color: Color(0xFF2E7D32)),
                     const SizedBox(width: 6),
                     Text(
-                      'MIDTRANS QRIS RESMI (BANK INDONESIA)',
+                      order.paymentEnvironment == 'sandbox' ? 'MIDTRANS QRIS SANDBOX' : 'MIDTRANS QRIS',
                       style: textStyle(11, weight: FontWeight.w800, color: const Color(0xFF2E7D32)),
                     ),
                   ],
@@ -374,8 +378,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                 ),
                 child: Column(
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -395,7 +400,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          'PEMBAYARAN RESMI',
+                          order.paymentEnvironment == 'sandbox' ? 'UJI PEMBAYARAN' : 'PEMBAYARAN',
                           style: textStyle(
                             11,
                             weight: FontWeight.w800,
@@ -406,7 +411,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'BCA, Mandiri, GoPay, OVO, Dana, ShopeePay, dll.',
+                      order.paymentEnvironment == 'sandbox' ? 'Gunakan Midtrans Simulator, tanpa uang sungguhan.' : 'Pindai menggunakan aplikasi pembayaran QRIS.',
                       textAlign: TextAlign.center,
                       style: textStyle(
                         10,
@@ -424,7 +429,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                           children: [
                             Opacity(
                               opacity: expired ? 0.12 : 1,
-                              child: QrImageView(
+                              child: order.qrPayload.isEmpty && order.qrImageUrl != null
+                                  ? Image.network(order.qrImageUrl!, errorBuilder: (_, _, _) => const Center(child: Text('QR belum dapat dimuat. Coba buka kembali pembayaran.')))
+                                  : QrImageView(
                                 key: const ValueKey('checkout-qr'),
                                 data: order.qrPayload,
                                 backgroundColor: Colors.white,
@@ -449,8 +456,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         const Icon(Icons.security_rounded, size: 13, color: Color(0xFF2E7D32)),
                         const SizedBox(width: 4),
@@ -482,11 +490,13 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
         ),
         const SizedBox(height: 8),
         KButton(
-          expired ? 'Buat QR baru' : 'Saya Sudah Bayar (Konfirmasi)',
+          expired ? 'Buat QR baru' : 'Periksa pembayaran',
           key: const ValueKey('checkout-confirm'),
           busy: _busy,
           onPressed: expired ? _open : () => _confirm(order),
         ),
+        if (_statusError != null) Text(_statusError!, textAlign: TextAlign.center),
+        if (order.paymentEnvironment == 'sandbox' && order.qrPayload.isNotEmpty)
         FilledButton.tonalIcon(
           style: FilledButton.styleFrom(
             padding: const EdgeInsets.symmetric(vertical: 14),
@@ -506,7 +516,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
           },
         ),
         const SizedBox(height: 4),
-        KButton('Batalkan', secondary: true, onPressed: _busy ? null : _cancel),
+        KButton('Kembali ke detail', secondary: true, onPressed: _busy ? null : _cancel),
       ],
     );
   }

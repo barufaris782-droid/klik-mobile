@@ -8,6 +8,8 @@ import '../../../data/models/ranked_match.dart';
 import '../../../features/tanding/logic/match_rules.dart';
 import '../../../shared/components/match_result_card.dart';
 import '../../../shared/widgets/klik_ui.dart';
+import '../../auth/logic/session_provider.dart';
+import '../logic/activity_rules.dart';
 
 class ActivityDetailScreen extends ConsumerStatefulWidget {
   const ActivityDetailScreen({required this.id, super.key});
@@ -19,9 +21,50 @@ class ActivityDetailScreen extends ConsumerStatefulWidget {
 
 class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
   bool busy = false;
+  bool _refreshingResults = false;
+  String? _resultError;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          ActivityRules.isAdmin(ref.read(localStateProvider).requireValue) &&
+          ref.read(authApiClientProvider).token != null) {
+        _refreshResults();
+      }
+    });
+  }
+
+  Future<void> _refreshResults() async {
+    if (_refreshingResults) return;
+    setState(() {
+      _refreshingResults = true;
+      _resultError = null;
+    });
+    try {
+      final sync = await ref.read(authApiClientProvider).fetchSync();
+      if (sync == null)
+        throw StateError(
+          'Hasil terbaru belum dapat dimuat. Coba segarkan kembali.',
+        );
+      if (!mounted) return;
+      await ref.read(localStateProvider.notifier).syncWithServer(sync);
+    } catch (_) {
+      if (mounted)
+        setState(
+          () => _resultError =
+              'Hasil terbaru belum dapat dimuat. Coba segarkan kembali.',
+        );
+    } finally {
+      if (mounted) setState(() => _refreshingResults = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final data = ref.watch(localStateProvider).requireValue;
+    final admin = ActivityRules.isAdmin(data);
     final matches = activitiesOf(data).where((a) => a.id == widget.id);
     if (matches.isEmpty) {
       return const KPage(
@@ -42,6 +85,21 @@ class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
     final captain = MatchRules.isCaptain(data, a.id);
     return KPage(
       title: a.isEvent ? 'Detail Event' : 'Detail Ruang',
+      actions: admin
+          ? [
+              IconButton(
+                tooltip: 'Segarkan hasil pertandingan',
+                onPressed: _refreshingResults ? null : _refreshResults,
+                icon: _refreshingResults
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+              ),
+            ]
+          : null,
       children: [
         if (a.sport == 'Futsal')
           ClipRRect(
@@ -128,12 +186,12 @@ class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
             secondary: true,
             onPressed: () => context.push('/match-teams/${a.id}'),
           ),
-          if (fixture?.ready != true)
+          if (!admin && fixture?.ready != true)
             const Text(
               'Input hasil tersedia setelah kedua ketua terdaftar dan pertandingan selesai.',
             ),
         ],
-        if (joined)
+        if (joined && !admin)
           KCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -155,8 +213,22 @@ class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
               ],
             ),
           ),
+        if (admin && ranked) ...[
+          const SectionTitle('Hasil akhir pertandingan'),
+          if (_resultError != null)
+            Text(
+              _resultError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          if (result == null)
+            const KCard(
+              child: Text(
+                'Belum ada hasil akhir. Menunggu skor dari ketua kedua tim.',
+              ),
+            ),
+        ],
         if (result != null) MatchResultCard(result: result, fixture: fixture),
-        if (!joined)
+        if (!joined && !admin)
           KButton(
             a.remaining == 0
                 ? 'Kegiatan penuh'
@@ -209,7 +281,7 @@ class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
             'Input hasil tersedia setelah ${dayLabel(a.endsAt)} pukul ${timeLabel(a.endsAt)}.',
             style: textStyle(12, color: secondary(context)),
           ),
-        if (joined && !a.owned && result == null)
+        if (joined && !admin && !a.owned && result == null)
           KButton(
             'Keluar dari kegiatan',
             secondary: true,

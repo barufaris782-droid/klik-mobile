@@ -5,6 +5,7 @@ import '../../../data/models/ranked_match.dart';
 import '../../../data/providers/local_state.dart';
 import '../../../shared/widgets/klik_ui.dart';
 import '../logic/match_rules.dart';
+import '../../events/logic/activity_rules.dart';
 
 class MatchTeamsScreen extends ConsumerStatefulWidget {
   const MatchTeamsScreen({required this.id, super.key});
@@ -32,6 +33,7 @@ class _MatchTeamsScreenState extends ConsumerState<MatchTeamsScreen> {
   @override
   Widget build(BuildContext context) {
     final data = ref.watch(localStateProvider).requireValue;
+    final admin = ActivityRules.isAdmin(data);
     final a = MatchRules.activityOf(data, widget.id);
     if (a == null || !MatchRules.rankedRoom(a)) {
       return const KPage(
@@ -49,6 +51,7 @@ class _MatchTeamsScreenState extends ConsumerState<MatchTeamsScreen> {
     final joined = (data['joined'] as List).contains(widget.id);
     final before = DateTime.now().isBefore(a.startsAt);
     final canRegister =
+        !admin &&
         joined &&
         before &&
         mine == null &&
@@ -78,7 +81,8 @@ class _MatchTeamsScreenState extends ConsumerState<MatchTeamsScreen> {
               },
             ),
           ),
-        if (mine != null) Text('Kamu terdaftar sebagai ketua ${mine.name}.'),
+        if (mine != null && !admin)
+          Text('Kamu terdaftar sebagai ketua ${mine.name}.'),
         if (canRegister) ...[
           TextFormField(
             controller: _name,
@@ -104,7 +108,7 @@ class _MatchTeamsScreenState extends ConsumerState<MatchTeamsScreen> {
             },
           ),
         ],
-        if (!joined)
+        if (!joined && !admin)
           const Text('Gabung room terlebih dahulu untuk mendaftarkan tim.'),
         if (!before)
           const Text(

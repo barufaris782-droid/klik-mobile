@@ -3,6 +3,17 @@ import '../../../data/models/local_record.dart';
 import '../../../data/models/ranked_match.dart';
 
 abstract final class ActivityRules {
+  static bool isAdmin(Map<String, dynamic> data) =>
+      (data['role'] as String?)?.trim().toLowerCase() == 'admin';
+
+  static void requireParticipant(Map<String, dynamic> data) {
+    if (isAdmin(data)) {
+      throw StateError(
+        'Admin hanya dapat melihat kegiatan dan hasil pertandingan, tidak dapat bergabung.',
+      );
+    }
+  }
+
   static void validateNew(Activity activity, DateTime now) {
     if (activity.id.trim().isEmpty ||
         !['room', 'event'].contains(activity.kind)) {
@@ -40,6 +51,7 @@ abstract final class ActivityRules {
     DateTime now, {
     bool previewPaymentConfirmed = false,
   }) {
+    requireParticipant(data);
     final list = data['joined'] as List;
     if (list.contains(id)) return;
     final found = (data['activities'] as List)

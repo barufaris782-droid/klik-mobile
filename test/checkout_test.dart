@@ -10,9 +10,50 @@ import 'package:klik_mobile/data/providers/local_state.dart';
 import 'package:klik_mobile/features/events/logic/activity_rules.dart';
 import 'package:klik_mobile/features/payments/logic/checkout_rules.dart';
 
-import 'app_test.dart' show MemoryRepository, app;
+import 'package:klik_mobile/app.dart';
+import 'package:klik_mobile/features/auth/data/auth_api_client.dart';
+import 'package:klik_mobile/features/auth/logic/session_provider.dart';
+
+import 'app_test.dart' show MemoryRepository;
+
+class SandboxApi extends AuthApiClient {
+  SandboxApi() : super('http://unused');
+  bool paid = false;
+  Map<String, dynamic> order(String id) {
+    final now = DateTime.now().toUtc();
+    return {
+      'reference': 'sandbox-order',
+      'activityId': id,
+      'amount': 35000,
+      'status': paid ? 'paid' : 'pending',
+      'paymentEnvironment': 'sandbox',
+      'createdAt': now.toIso8601String(),
+      'expiresAt': now.add(const Duration(minutes: 15)).toIso8601String(),
+      'qrPayload': 'official-sandbox-qr',
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> getCheckout(String id) async => order(id);
+  @override
+  Future<Map<String, dynamic>> confirmCheckout(String reference) async =>
+      order('test-room');
+  @override
+  Future<Map<String, dynamic>> checkPaymentStatus(String reference) async =>
+      order('test-room');
+}
+
+final sandboxApi = SandboxApi();
+Widget app(MemoryRepository repository) => ProviderScope(
+  overrides: [
+    localRepositoryProvider.overrideWithValue(repository),
+    authApiClientProvider.overrideWithValue(sandboxApi),
+  ],
+  child: const KlikApp(),
+);
 
 void main() {
+  setUp(() => sandboxApi.paid = false);
   final now = DateTime(2030, 1, 1, 12);
   Map<String, dynamic> record({int price = 35000}) {
     final data = MemoryRepository().record;
@@ -31,6 +72,26 @@ void main() {
     expect(data['activities'][0]['occupied'], 1);
     expect(CheckoutRules.read(data, 'test-room')!.amount, 35000);
     expect(LocalRecord.validate(data), same(data));
+  });
+  test('old backend response requests restart without saving a payment', () {
+    final data = record();
+    final response = sandboxApi.order('test-room')..remove('paymentEnvironment');
+    expect(
+      () => CheckoutRules.applyServer(data, 'test-room', response),
+      throwsA(isA<StateError>().having(
+        (error) => error.message, 'message', contains('versi lama'),
+      )),
+    );
+    expect(data['checkoutPreviews'], isNull);
+  });
+  test('checkout uses selected activity amount from payment API', () {
+    for (final amount in [17000, 42000]) {
+      final data = record(price: amount);
+      final response = sandboxApi.order('test-room')..['amount'] = amount;
+      CheckoutRules.applyServer(data, 'test-room', response);
+      expect(CheckoutRules.read(data, 'test-room')!.amount, amount);
+      expect(data['joined'], isEmpty);
+    }
   });
   test('opening again reuses the pending code and its deadline', () {
     final data = record();
@@ -108,6 +169,53 @@ void main() {
       }
     },
   );
+  test(
+    'server pending cannot confirm payment and repeated settlement joins once',
+    () async {
+      final repository = MemoryRepository();
+      repository.record['activities'][0]['price'] = 35000;
+      final container = ProviderContainer(
+        overrides: [
+          localRepositoryProvider.overrideWithValue(repository),
+          authApiClientProvider.overrideWithValue(sandboxApi),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(localStateProvider.future);
+      final notifier = container.read(localStateProvider.notifier);
+      await notifier.openCheckout('test-room');
+      await expectLater(
+        notifier.confirmCheckout('test-room', 'sandbox-order'),
+        throwsStateError,
+      );
+      expect(repository.record['joined'], isEmpty);
+      sandboxApi.paid = true;
+      await notifier.refreshCheckout('test-room', 'sandbox-order');
+      await notifier.confirmCheckout('test-room', 'sandbox-order');
+      expect(repository.record['joined'], ['test-room']);
+      expect(repository.record['activities'][0]['occupied'], 2);
+      expect(
+        CheckoutRules.read(repository.record, 'test-room')!.status,
+        'paid',
+      );
+    },
+  );
+  test('unauthenticated payment does not create a local QR', () async {
+    final repository = MemoryRepository();
+    final container = ProviderContainer(
+      overrides: [
+        localRepositoryProvider.overrideWithValue(repository),
+        authApiClientProvider.overrideWithValue(AuthApiClient('http://unused')),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(localStateProvider.future);
+    await expectLater(
+      container.read(localStateProvider.notifier).openCheckout('test-room'),
+      throwsStateError,
+    );
+    expect(repository.record['checkoutPreviews'], isNull);
+  });
   test('free activities keep their direct join flow', () {
     final data = record(price: 0);
     ActivityRules.join(data, 'test-room', now);
@@ -120,13 +228,17 @@ void main() {
       final repository = MemoryRepository();
       repository.record['activities'][0]['price'] = 35000;
       final container = ProviderContainer(
-        overrides: [localRepositoryProvider.overrideWithValue(repository)],
+        overrides: [
+          localRepositoryProvider.overrideWithValue(repository),
+          authApiClientProvider.overrideWithValue(sandboxApi),
+        ],
       );
       addTearDown(container.dispose);
       await container.read(localStateProvider.future);
       final notifier = container.read(localStateProvider.notifier);
       await notifier.openCheckout('test-room');
       final order = CheckoutRules.read(repository.record, 'test-room')!;
+      sandboxApi.paid = true;
       repository.rejectWrite = true;
       await expectLater(
         notifier.confirmCheckout('test-room', order.reference),
@@ -173,12 +285,13 @@ void main() {
     expect(find.textContaining('Simulasi'), findsNothing);
     expect(repository.record['joined'], isEmpty);
     await tester.scrollUntilVisible(
-      find.text('Konfirmasi pembayaran'),
+      find.text('Periksa pembayaran'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Konfirmasi pembayaran'));
+    sandboxApi.paid = true;
+    await tester.tap(find.text('Periksa pembayaran'));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('checkout-complete')), findsOneWidget);
     expect(repository.record['joined'], ['test-room']);
@@ -196,17 +309,17 @@ void main() {
     container.read(appRouterProvider).go('/checkout/test-room');
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('Batalkan'),
+      find.text('Kembali ke detail'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Batalkan'));
+    await tester.tap(find.text('Kembali ke detail'));
     await tester.pumpAndSettle();
     expect(repository.record['joined'], isEmpty);
     expect(
       CheckoutRules.read(repository.record, 'test-room')!.status,
-      'cancelled',
+      'pending',
     );
     expect(find.byType(QrImageView), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());

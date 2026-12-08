@@ -120,6 +120,9 @@ abstract final class LocalRecord {
               ![
                 'pending',
                 'demo_confirmed',
+                'paid',
+                'expired',
+                'failed',
                 'cancelled',
               ].contains(order.status)) {
             throw const FormatException();

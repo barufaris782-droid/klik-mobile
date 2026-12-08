@@ -141,11 +141,15 @@ Jangan gunakan backend ini untuk produksi: password akun saat ini disimpan sebag
 
 
 
-## Contoh halaman QRIS
+## Pembayaran QRIS Midtrans Sandbox
 
-Pada pertandingan berbayar, Gabung membuka halaman QR terlebih dahulu. Tekan Konfirmasi pembayaran untuk mencoba pendaftaran. Data kode dan konfirmasi tersimpan lokal pada checkoutPreviews. QR tersebut adalah contoh berisi JSON test_only, bukan kode QRIS untuk menerima uang. Midtrans dan server pembayaran belum terhubung. Tampilan ini tidak diberi tulisan Simulasi; batas teknis tetap dicatat dalam CHANGES-0.4.2.md.
+Alur online menggunakan QRIS dari Midtrans dan memverifikasi status pembayaran melalui API backend. Konfirmasi manual tidak membuat transaksi lunas; peserta didaftarkan setelah status `settlement`. Panduan konfigurasi, simulator, webhook, dan pengujian tersedia di [server/MIDTRANS-SANDBOX.md](server/MIDTRANS-SANDBOX.md).
 
+## Lapangan milik pemilik
 
+Login dengan role **pemilik**, buka **Lapangan Saya**, lalu pilih **Tambah Lapangan**. Isi nama, olahraga, alamat, dan deskripsi/fasilitas (opsional). Ulangi untuk setiap lapangan baru, misalnya Futsal A dan Futsal B. Setiap lapangan disimpan sebagai data terpisah di PostgreSQL dan muncul di katalog pencarian. Daftar pemilik hanya memuat lapangan milik akun tersebut.
+
+Jalankan ulang backend setelah memperbarui kode agar endpoint `POST /api/owner/venues` tersedia. Fitur tambah lapangan membutuhkan login online dan koneksi API. Untuk memeriksa penyimpanan serta pemisahan antar-pemilik, jalankan `dart run tool/check_owner_venues_api.dart` dari folder `server`; tes membuat akun/lapangan sementara dan membersihkannya setelah selesai.
 
 ## Hasil room Berperingkat
 

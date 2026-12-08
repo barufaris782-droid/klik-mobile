@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../data/providers/local_state.dart';
 import '../../features/auth/presentation/welcome_screen.dart';
 import '../../features/auth/presentation/auth_screen.dart';
+import '../../features/auth/presentation/login_intro_screen.dart';
 import '../../features/home/presentation/home_screen.dart';
 import '../../features/home/presentation/search_screen.dart';
 import '../../features/home/presentation/notifications_screen.dart';
@@ -42,7 +43,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
   final currentRole = state?['role'] as String?;
 
   final router = GoRouter(
-    initialLocation: isOnboarded ? getRouteForRole(currentRole) : '/welcome',
+    initialLocation: isOnboarded ? getRouteForRole(currentRole) : '/intro',
     routes: [
       StatefulShellRoute.indexedStack(
         builder: (c, s, shell) => AppShell(navigationShell: shell),
@@ -79,7 +80,20 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         ],
       ),
       GoRoute(path: '/welcome', builder: (c, s) => const WelcomeScreen()),
-      GoRoute(path: '/login', builder: (c, s) => const AuthScreen()),
+      GoRoute(
+        path: '/intro',
+        builder: (c, s) => LoginIntroScreen(onComplete: () => c.go('/login')),
+      ),
+      GoRoute(
+        path: '/login',
+        pageBuilder: (c, s) => CustomTransitionPage(
+          key: s.pageKey,
+          transitionDuration: const Duration(milliseconds: 300),
+          child: const AuthScreen(),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) =>
+              FadeTransition(opacity: animation, child: child),
+        ),
+      ),
       GoRoute(
         path: '/register',
         builder: (c, s) => const AuthScreen(mode: 'register'),
@@ -187,7 +201,9 @@ final appRouterProvider = Provider<GoRouter>((ref) {
   ref.listen(localStateProvider, (previous, next) {
     if (previous?.asData == null &&
         next.asData?.value['onboarded'] == true &&
-        router.routeInformationProvider.value.uri.path == '/welcome') {
+        ['/welcome', '/intro'].contains(
+          router.routeInformationProvider.value.uri.path,
+        )) {
       final role = next.asData?.value['role'] as String?;
       router.go(getRouteForRole(role));
     }

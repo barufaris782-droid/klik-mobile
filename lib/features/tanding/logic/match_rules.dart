@@ -1,5 +1,6 @@
 import '../../../data/models/activity.dart';
 import '../../../data/models/ranked_match.dart';
+import '../../events/logic/activity_rules.dart';
 
 abstract final class MatchRules {
   static Activity? activityOf(Map<String, dynamic> data, String id) {
@@ -20,6 +21,7 @@ abstract final class MatchRules {
     String name,
     DateTime now,
   ) {
+    ActivityRules.requireParticipant(data);
     final a = activityOf(data, id);
     if (a == null || !rankedRoom(a)) {
       throw StateError('Pendaftaran tim hanya untuk room Berperingkat.');
@@ -66,7 +68,8 @@ abstract final class MatchRules {
 
   static bool isCaptain(Map<String, dynamic> data, String id) {
     final a = activityOf(data, id), fixture = RankedMatch.read(data, id);
-    return a != null &&
+    return !ActivityRules.isAdmin(data) &&
+        a != null &&
         rankedRoom(a) &&
         fixture?.ready == true &&
         (data['joined'] as List).contains(id) &&
@@ -74,6 +77,9 @@ abstract final class MatchRules {
   }
 
   static String? denial(Map<String, dynamic> data, String id, DateTime now) {
+    if (ActivityRules.isAdmin(data)) {
+      return 'Admin hanya dapat melihat hasil pertandingan. Skor diisi oleh ketua kedua tim.';
+    }
     final a = activityOf(data, id);
     if (a == null) return 'Room tidak ditemukan.';
     if (!rankedRoom(a)) {

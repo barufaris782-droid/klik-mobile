@@ -361,7 +361,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           ),
         if (!reset)
           TextButton(
-            onPressed: () => context.push(register ? '/login' : '/register'),
+            onPressed: () => context.push(register ? '/intro' : '/register'),
             child: Text(
               register ? 'Sudah punya akun? Masuk' : 'Belum punya akun? Daftar',
             ),

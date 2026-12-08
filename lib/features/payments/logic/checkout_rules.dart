@@ -28,7 +28,59 @@ abstract final class CheckoutRules {
         : CheckoutPreview.fromJson(Map<String, dynamic>.from(raw as Map));
   }
 
+  /// Apply only an authenticated response from the payment API.
+  static void applyServer(
+    Map<String, dynamic> data,
+    String id,
+    Map<String, dynamic> response, {
+    String? reference,
+  }) {
+    ActivityRules.requireParticipant(data);
+    if (!response.containsKey('paymentEnvironment')) {
+      throw StateError(
+        'Server pembayaran masih versi lama. Jalankan ulang backend KLIK, lalu coba lagi.',
+      );
+    }
+    final order = CheckoutPreview.fromJson(response);
+    if (order.activityId != id ||
+        order.reference.isEmpty ||
+        (reference != null && order.reference != reference) ||
+        order.amount <= 0 ||
+        ![
+          'pending',
+          'paid',
+          'expired',
+          'cancelled',
+          'failed',
+        ].contains(order.status) ||
+        !['sandbox', 'production'].contains(order.paymentEnvironment) ||
+        (order.status == 'pending' &&
+            order.qrPayload.isEmpty &&
+            order.qrImageUrl == null)) {
+      throw StateError(
+        'Data pembayaran server tidak valid. Buka kembali pembayaran.',
+      );
+    }
+    final previous = read(data, id);
+    if (previous?.status == 'paid' &&
+        previous?.reference == order.reference &&
+        order.status != 'paid') {
+      return;
+    }
+    (data.putIfAbsent('checkoutPreviews', () => <String, dynamic>{})
+        as Map)[id] = order
+        .toJson();
+    if (order.status == 'paid' && !(data['joined'] as List).contains(id)) {
+      (data['joined'] as List).add(id);
+      final activity = (data['activities'] as List).cast<Map>().firstWhere(
+        (a) => a['id'] == id,
+      );
+      activity['occupied'] = (activity['occupied'] as int) + 1;
+    }
+  }
+
   static void open(Map<String, dynamic> data, String id, DateTime now) {
+    ActivityRules.requireParticipant(data);
     if ((data['joined'] as List).contains(id)) {
       throw StateError('Kamu sudah bergabung.');
     }
@@ -60,6 +112,7 @@ abstract final class CheckoutRules {
     String reference,
     DateTime now,
   ) {
+    ActivityRules.requireParticipant(data);
     final order = read(data, id);
     if (order == null || order.reference != reference) {
       throw StateError(

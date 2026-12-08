@@ -5,12 +5,14 @@ import 'package:go_router/go_router.dart';
 import '../../../data/providers/local_state.dart';
 import '../../../shared/widgets/klik_ui.dart';
 import '../../auth/logic/session_provider.dart';
+import 'owner_venue_form_screen.dart';
 
 class OwnerDashboardScreen extends ConsumerStatefulWidget {
   const OwnerDashboardScreen({super.key});
 
   @override
-  ConsumerState<OwnerDashboardScreen> createState() => _OwnerDashboardScreenState();
+  ConsumerState<OwnerDashboardScreen> createState() =>
+      _OwnerDashboardScreenState();
 }
 
 class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
@@ -50,6 +52,7 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
           _bookings = bookings;
           _loading = false;
         });
+        await _cacheVenues(venues);
       }
     } catch (e) {
       if (mounted) {
@@ -59,6 +62,50 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
         });
       }
     }
+  }
+
+  Future<void> _cacheVenues(List<Map<String, dynamic>> venues) async {
+    try {
+      await ref.read(localStateProvider.future);
+      if (!mounted) return;
+      await ref.read(localStateProvider.notifier).change((data) {
+        final catalog = (data['venues'] as List)
+            .map((v) => Map<String, dynamic>.from(v as Map))
+            .toList();
+        for (final venue in venues) {
+          catalog.removeWhere(
+            (v) => v['id'] == venue['id'] || v['name'] == venue['name'],
+          );
+          catalog.add(venue);
+        }
+        data['venues'] = catalog;
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Data tersimpan di server, tetapi salinan di perangkat belum diperbarui. Segarkan untuk mencoba lagi.',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _addVenue() async {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    final venue = await Navigator.of(context).push<Map<String, dynamic>>(
+      MaterialPageRoute(builder: (_) => const OwnerVenueFormScreen()),
+    );
+    if (venue == null || !mounted) return;
+    setState(
+      () => _venues = [venue, ..._venues.where((v) => v['id'] != venue['id'])],
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Lapangan berhasil ditambahkan.')),
+    );
+    await _cacheVenues([venue]);
   }
 
   @override
@@ -80,7 +127,7 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: 'Segarkan',
-            onPressed: _loadOwnerData,
+            onPressed: _loading ? null : _loadOwnerData,
           ),
           IconButton(
             icon: const Icon(Icons.logout),
@@ -94,7 +141,9 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
               if (ok) {
                 ref.read(authApiClientProvider).logout();
                 ref.read(sessionProvider.notifier).state = null;
-                await ref.read(localStateProvider.notifier).change((j) => j['onboarded'] = false);
+                await ref
+                    .read(localStateProvider.notifier)
+                    .change((j) => j['onboarded'] = false);
                 if (context.mounted) context.go('/welcome');
               }
             },
@@ -113,26 +162,23 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(_error!, textAlign: TextAlign.center),
-                        const SizedBox(height: 16),
-                        KButton('Coba Lagi', onPressed: _loadOwnerData),
-                      ],
-                    ),
-                  ),
-                )
-              : TabBarView(
-                  controller: _tabController,
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    _buildBookingsTab(),
-                    _buildVenuesTab(),
+                    Text(_error!, textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    KButton('Coba Lagi', onPressed: _loadOwnerData),
                   ],
                 ),
+              ),
+            )
+          : TabBarView(
+              controller: _tabController,
+              children: [_buildBookingsTab(), _buildVenuesTab()],
+            ),
     );
   }
 
@@ -172,7 +218,8 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
         final customerName = b['customerName'] as String? ?? 'Pelanggan';
         final sport = b['sport'] as String? ?? 'Olahraga';
         final status = b['status'] as String? ?? 'pending';
-        final startsAt = DateTime.tryParse(b['startsAt'] as String? ?? '')?.toLocal();
+        final startsAt = DateTime.tryParse(b['startsAt'] as String? ?? '')
+            ?.toLocal();
 
         Color statusBg;
         Color statusFg;
@@ -204,18 +251,28 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                 Row(
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
                       decoration: BoxDecoration(
                         color: statusBg,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
                         statusLabel,
-                        style: textStyle(11, weight: FontWeight.w700, color: statusFg),
+                        style: textStyle(
+                          11,
+                          weight: FontWeight.w700,
+                          color: statusFg,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Text(sport, style: textStyle(12, color: secondary(context))),
+                    Text(
+                      sport,
+                      style: textStyle(12, color: secondary(context)),
+                    ),
                     const Spacer(),
                     if (startsAt != null)
                       Text(
@@ -228,9 +285,13 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                 Text(venueName, style: textStyle(16, weight: FontWeight.w700)),
                 const SizedBox(height: 4),
                 Text('Pemesan: $customerName', style: textStyle(13)),
-                if (b['notes'] != null && (b['notes'] as String).isNotEmpty) ...[
+                if (b['notes'] != null &&
+                    (b['notes'] as String).isNotEmpty) ...[
                   const SizedBox(height: 4),
-                  Text('Catatan: ${b['notes']}', style: textStyle(12, color: secondary(context))),
+                  Text(
+                    'Catatan: ${b['notes']}',
+                    style: textStyle(12, color: secondary(context)),
+                  ),
                 ],
                 if (status == 'pending') ...[
                   const SizedBox(height: 12),
@@ -244,7 +305,12 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                         ),
                         onPressed: () async {
                           try {
-                            await ref.read(authApiClientProvider).updateOwnerBookingStatus(bookingId, 'rejected');
+                            await ref
+                                .read(authApiClientProvider)
+                                .updateOwnerBookingStatus(
+                                  bookingId,
+                                  'rejected',
+                                );
                             _loadOwnerData();
                           } catch (e) {
                             if (context.mounted) {
@@ -264,7 +330,12 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                         ),
                         onPressed: () async {
                           try {
-                            await ref.read(authApiClientProvider).updateOwnerBookingStatus(bookingId, 'confirmed');
+                            await ref
+                                .read(authApiClientProvider)
+                                .updateOwnerBookingStatus(
+                                  bookingId,
+                                  'confirmed',
+                                );
                             _loadOwnerData();
                           } catch (e) {
                             if (context.mounted) {
@@ -288,27 +359,46 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
   }
 
   Widget _buildVenuesTab() {
-    final allVenues = ref.watch(localStateProvider).asData?.value['venues'] as List? ?? [];
-    final displayVenues = _venues.isNotEmpty ? _venues : allVenues.cast<Map<String, dynamic>>();
-
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         Row(
           children: [
-            Text(
-              'Kelola Lapangan / Venue',
-              style: textStyle(16, weight: FontWeight.w700),
+            Expanded(
+              child: Text(
+                'Kelola Lapangan',
+                style: textStyle(16, weight: FontWeight.w700),
+              ),
             ),
-            const Spacer(),
             Text(
-              '${displayVenues.length} Lapangan',
+              '${_venues.length} Lapangan',
               style: textStyle(12, color: secondary(context)),
             ),
           ],
         ),
         const SizedBox(height: 12),
-        for (final v in displayVenues) ...[
+        KButton('Tambah Lapangan', onPressed: _addVenue),
+        const SizedBox(height: 16),
+        if (_venues.isEmpty)
+          KCard(
+            child: Column(
+              children: [
+                const Icon(Icons.stadium_outlined, size: 48),
+                const SizedBox(height: 12),
+                Text(
+                  'Belum ada lapangan milik Anda',
+                  style: textStyle(16, weight: FontWeight.w700),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Tambahkan lapangan pertama Anda. Anda dapat menambahkan lapangan lain kapan saja.',
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        for (final v in _venues) ...[
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: KCard(
@@ -336,7 +426,8 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                       ),
                     ],
                   ),
-                  if (v['description'] != null && (v['description'] as String).isNotEmpty) ...[
+                  if (v['description'] != null &&
+                      (v['description'] as String).isNotEmpty) ...[
                     const SizedBox(height: 8),
                     Text(
                       v['description'] as String,
@@ -344,13 +435,15 @@ class _OwnerDashboardScreenState extends ConsumerState<OwnerDashboardScreen>
                     ),
                   ],
                   const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
+                  Wrap(
+                    alignment: WrapAlignment.end,
                     children: [
                       OutlinedButton.icon(
-                        icon: const Icon(Icons.calendar_month, size: 16),
-                        label: const Text('Jadwal & Ketersediaan'),
-                        onPressed: () => context.push('/venue/${Uri.encodeComponent(v['name'] as String? ?? '')}'),
+                        icon: const Icon(Icons.info_outline, size: 16),
+                        label: const Text('Detail Lapangan'),
+                        onPressed: () => context.push(
+                          '/venue/${Uri.encodeComponent(v['name'] as String? ?? '')}',
+                        ),
                       ),
                     ],
                   ),

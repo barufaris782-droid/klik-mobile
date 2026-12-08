@@ -111,47 +111,24 @@ class AuthApiClient {
     return null;
   }
 
-  /// Create or fetch checkout order from server.
-  Future<Map<String, dynamic>?> getCheckout(String activityId) async {
+  Future<Map<String, dynamic>> _paymentRequest(String path, {bool post = false}) async {
+    if (_token == null || _token!.isEmpty) {
+      throw StateError('Login terlebih dahulu untuk melakukan pembayaran.');
+    }
     try {
-      final response = await http.get(
-        Uri.parse('$_baseUrl/api/checkout/$activityId'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
-      }
-    } catch (_) {}
-    return null;
+      final uri = Uri.parse('$_baseUrl/api/checkout/$path');
+      final response = await (post ? http.post(uri, headers: _headers) : http.get(uri, headers: _headers))
+          .timeout(const Duration(seconds: 25));
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200) throw StateError(data['error'] as String? ?? 'Pembayaran belum dapat diproses.');
+      return data;
+    } on StateError { rethrow; }
+    catch (_) { throw StateError('Server pembayaran belum dapat dihubungi. Coba lagi.'); }
   }
 
-  /// Confirm payment of an order via reference.
-  Future<Map<String, dynamic>?> confirmCheckout(String reference) async {
-    try {
-      final response = await http.post(
-        Uri.parse('$_baseUrl/api/checkout/$reference/confirm'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  /// Check payment status of an order via reference.
-  Future<Map<String, dynamic>?> checkPaymentStatus(String reference) async {
-    try {
-      final response = await http.get(
-        Uri.parse('$_baseUrl/api/checkout/$reference/status'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
-      }
-    } catch (_) {}
-    return null;
-  }
+  Future<Map<String, dynamic>> getCheckout(String activityId) => _paymentRequest(Uri.encodeComponent(activityId));
+  Future<Map<String, dynamic>> confirmCheckout(String reference) => _paymentRequest('${Uri.encodeComponent(reference)}/confirm', post: true);
+  Future<Map<String, dynamic>> checkPaymentStatus(String reference) => _paymentRequest('${Uri.encodeComponent(reference)}/status');
 
   /// Send a friend request to another player.
   Future<void> sendFriendRequest(String targetPlayerId) async {
@@ -444,34 +421,47 @@ class AuthApiClient {
 
   /// Owner: Get owned venues
   Future<List<Map<String, dynamic>>> getOwnerVenues() async {
+    final data = await _ownerRequest('venues');
+    return (data['venues'] as List)
+        .map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  }
+
+  Future<Map<String, dynamic>> createOwnerVenue({
+    required String name,
+    required String sport,
+    required String address,
+    String description = '',
+  }) => _ownerRequest('venues', body: {
+    'name': name, 'sport': sport, 'address': address, 'description': description,
+  });
+
+  Future<Map<String, dynamic>> _ownerRequest(String path, {Map<String, dynamic>? body}) async {
+    if (_token == null || _token!.isEmpty) {
+      throw StateError('Silakan login sebagai pemilik lapangan terlebih dahulu.');
+    }
     try {
-      final response = await http.get(
-        Uri.parse('$_baseUrl/api/owner/venues'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body) as Map<String, dynamic>;
-        final list = data['venues'] as List;
-        return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      final uri = Uri.parse('$_baseUrl/api/owner/$path');
+      final response = await (body == null
+          ? http.get(uri, headers: _headers)
+          : http.post(uri, headers: _headers, body: jsonEncode(body)))
+          .timeout(const Duration(seconds: 20));
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200 && response.statusCode != 201) {
+        throw StateError(data['error'] as String? ?? 'Gagal memproses data lapangan.');
       }
-    } catch (_) {}
-    return [];
+      return data;
+    } on StateError {
+      rethrow;
+    } catch (_) {
+      throw StateError('Server lapangan belum dapat dihubungi. Coba lagi.');
+    }
   }
 
   /// Owner: Get bookings for owned venues
   Future<List<Map<String, dynamic>>> getOwnerBookings() async {
-    try {
-      final response = await http.get(
-        Uri.parse('$_baseUrl/api/owner/bookings'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body) as Map<String, dynamic>;
-        final list = data['bookings'] as List;
-        return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-      }
-    } catch (_) {}
-    return [];
+    final data = await _ownerRequest('bookings');
+    return (data['bookings'] as List)
+        .map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
   /// Owner: Update booking status (confirm, reject)

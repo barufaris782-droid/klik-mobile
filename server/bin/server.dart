@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import '../lib/midtrans.dart';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:mailer/mailer.dart';
@@ -54,6 +55,8 @@ Future<void> main() async {
     await _db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(20) DEFAULT 'pemain'");
   } catch (_) {}
 
+  await _ensurePaymentSchema();
+
   final router = Router()
     // Auth
     ..post('/api/auth/register', _handleRegister)
@@ -70,6 +73,7 @@ Future<void> main() async {
     ..delete('/api/admin/activities/<id>', _handleAdminDeleteActivity)
     // Pemilik Lapangan (Venue Owner)
     ..get('/api/owner/venues', _handleOwnerGetVenues)
+    ..post('/api/owner/venues', _handleCreateVenue)
     ..get('/api/owner/bookings', _handleOwnerGetBookings)
     ..post('/api/owner/bookings/<id>/status', _handleOwnerUpdateBookingStatus)
     // Profile
@@ -99,8 +103,6 @@ Future<void> main() async {
     ..post('/api/checkout/<reference>/confirm', _handleConfirmCheckout)
     ..get('/api/checkout/<reference>/status', _handleCheckPaymentStatus)
     ..post('/api/midtrans/webhook', _handleMidtransWebhook)
-    ..get('/api/pay/<reference>', _handlePublicPayPage)
-    ..post('/api/pay/<reference>/submit', _handlePublicPaySubmit)
     // Match Scores
     ..post('/api/matches/<activityId>/score', _handleSubmitScore)
     ..get('/api/matches/<activityId>/result', _handleGetMatchResult)
@@ -801,6 +803,7 @@ Future<Response> _handleGetActivityDetail(Request request, String id) async {
 Future<Response> _handleJoinActivity(Request request, String id) async {
   final userId = _extractUserId(request);
   if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+  if (await _isAdminUser(userId)) return _json({'error': 'Admin tidak dapat bergabung ke kegiatan.'}, 403);
 
   final act = await _db.execute(
     Sql.named(
@@ -894,15 +897,29 @@ Future<Response> _handleGetVenues(Request request) async {
 Future<Response> _handleCreateVenue(Request request) async {
   final userId = _extractUserId(request);
   if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
-  final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
-  final name = (body['name'] as String?)?.trim() ?? '';
-  final sport = (body['sport'] as String?)?.trim() ?? '';
-  final address = (body['address'] as String?)?.trim() ?? '';
+  final denied = await _requireVenueOwner(userId);
+  if (denied != null) return denied;
+  dynamic body;
+  try {
+    body = jsonDecode(await request.readAsString());
+  } on FormatException {
+    return _json({'error': 'Data lapangan tidak valid.'}, 400);
+  }
+  if (body is! Map<String, dynamic> ||
+      body['name'] is! String || body['sport'] is! String ||
+      body['address'] is! String ||
+      (body['description'] != null && body['description'] is! String)) {
+    return _json({'error': 'Data lapangan tidak valid.'}, 400);
+  }
+  final name = (body['name'] as String).trim();
+  final sport = (body['sport'] as String).trim();
+  final address = (body['address'] as String).trim();
   final description = (body['description'] as String?)?.trim() ?? '';
   if (name.isEmpty ||
       name.length > 200 ||
       address.isEmpty ||
       address.length > 300 ||
+      description.length > 2000 ||
       ![
         'Futsal',
         'Basket',
@@ -1341,612 +1358,165 @@ Future<List<Map<String, dynamic>>> _fetchRankings({
 // 7. CHECKOUT / QRIS HANDLERS (Midtrans Gateway Integration)
 // ════════════════════════════════════════════════════════════
 
-String get _midtransBaseUrl => (_config['MIDTRANS_IS_PRODUCTION'] == true)
-    ? 'https://api.midtrans.com'
-    : 'https://api.sandbox.midtrans.com';
+MidtransClient get _gateway => MidtransClient(
+  _config['MIDTRANS_SERVER_KEY'] as String? ?? '',
+  production: _config['MIDTRANS_IS_PRODUCTION'] == true,
+);
+String get _paymentEnvironment => _gateway.production ? 'production' : 'sandbox';
+final _checkoutRequests = <String, Future<Map<String, dynamic>>>{};
 
-String? get _midtransAuthHeader {
-  final serverKey = _config['MIDTRANS_SERVER_KEY'] as String? ?? '';
-  if (serverKey.isEmpty) return null;
-  return 'Basic ${base64Encode(utf8.encode('$serverKey:'))}';
+Future<void> _ensurePaymentSchema() async {
+  await _db.runTx((tx) async {
+    await tx.execute('ALTER TABLE checkout_previews ADD COLUMN IF NOT EXISTS qr_payload TEXT');
+    await tx.execute('ALTER TABLE checkout_previews ADD COLUMN IF NOT EXISTS qr_image_url TEXT');
+    await tx.execute('ALTER TABLE checkout_previews ADD COLUMN IF NOT EXISTS payment_environment VARCHAR(10)');
+    await tx.execute('ALTER TABLE checkout_previews DROP CONSTRAINT IF EXISTS checkout_previews_status_check');
+    await tx.execute("ALTER TABLE checkout_previews ADD CONSTRAINT checkout_previews_status_check CHECK (status IN ('pending','paid','demo_confirmed','cancelled','expired','failed'))");
+    await tx.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_checkout_pending_payment ON checkout_previews (activity_id, user_id, payment_environment) WHERE status = 'pending'");
+  });
 }
 
-Future<Map<String, dynamic>?> _chargeMidtransQris({
-  required String reference,
-  required int amount,
-}) async {
-  final auth = _midtransAuthHeader;
-  if (auth == null) return null;
-
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-  try {
-    final uri = Uri.parse('$_midtransBaseUrl/v2/charge');
-    final req = await client.postUrl(uri);
-    req.headers.set(HttpHeaders.authorizationHeader, auth);
-    req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-
-    final body = jsonEncode({
-      'payment_type': 'qris',
-      'transaction_details': {
-        'order_id': reference,
-        'gross_amount': amount,
-      },
-    });
-    req.write(body);
-    final res = await req.close();
-    final resBody = await res.transform(utf8.decoder).join();
-    if (res.statusCode == 200 || res.statusCode == 201) {
-      return jsonDecode(resBody) as Map<String, dynamic>;
-    } else {
-      print('❌ Midtrans charge error (${res.statusCode}): $resBody');
-    }
-  } catch (e) {
-    print('❌ Midtrans charge exception: $e');
-  } finally {
-    client.close();
+Future<Response> _paymentResponse(Future<Map<String, dynamic>> Function() action) async {
+  try { return _json(await action()); }
+  on PaymentError catch (e) { return _json({'error': e.message}, e.status); }
+  catch (e) {
+    print('Payment processing failed: ${e.runtimeType}');
+    return _json({'error': 'Pembayaran belum dapat diproses. Coba periksa kembali.'}, 500);
   }
-  return null;
 }
 
-Future<Map<String, dynamic>?> _checkMidtransStatus(String reference) async {
-  final auth = _midtransAuthHeader;
-  if (auth == null) return null;
+Map<String, dynamic> _checkoutJson(Map<String, dynamic> row) => {
+  'reference': row['reference'], 'activityId': row['activity_id'],
+  'amount': row['amount'], 'status': row['status'],
+  'createdAt': (row['created_at'] as DateTime).toUtc().toIso8601String(),
+  'expiresAt': (row['expires_at'] as DateTime).toUtc().toIso8601String(),
+  'qrPayload': row['qr_payload'], 'qrImageUrl': row['qr_image_url'],
+  'paymentEnvironment': row['payment_environment'],
+};
 
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-  try {
-    final uri = Uri.parse('$_midtransBaseUrl/v2/$reference/status');
-    final req = await client.getUrl(uri);
-    req.headers.set(HttpHeaders.authorizationHeader, auth);
-    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-
-    final res = await req.close();
-    final resBody = await res.transform(utf8.decoder).join();
-    if (res.statusCode == 200) {
-      return jsonDecode(resBody) as Map<String, dynamic>;
-    }
-  } catch (e) {
-    print('❌ Midtrans status check exception: $e');
-  } finally {
-    client.close();
+Future<Map<String, dynamic>> _checkoutRow(String reference, {int? userId}) async {
+  final rows = await _db.execute(Sql.named('SELECT * FROM checkout_previews WHERE reference = @ref'), parameters: {'ref': reference});
+  if (rows.isEmpty || (userId != null && rows.first.toColumnMap()['user_id'] != userId)) {
+    throw const PaymentError('Transaksi tidak ditemukan.', 404);
   }
-  return null;
+  final row = rows.first.toColumnMap();
+  if (row['payment_environment'] != _paymentEnvironment) {
+    throw const PaymentError('Transaksi berasal dari konfigurasi lama. Buka pembayaran baru.', 409);
+  }
+  return row;
 }
 
-Future<void> _markCheckoutAsPaid({
-  required String reference,
-  required String activityId,
-  required int userId,
-  required int amount,
-  String source = 'Midtrans QRIS',
-}) async {
-  // Update status checkout menjadi 'paid'
-  await _db.execute(
-    Sql.named("UPDATE checkout_previews SET status = 'paid' WHERE reference = @ref"),
-    parameters: {'ref': reference},
-  );
-
-  // Daftarkan user ke activity_participants (jika belum)
-  try {
-    await _db.execute(
-      Sql.named('''
-        INSERT INTO activity_participants (activity_id, user_id)
-        VALUES (@actId, @uid)
-        ON CONFLICT DO NOTHING
-      '''),
-      parameters: {'actId': activityId, 'uid': userId},
-    );
-
-    // Tambah occupied counter
-    await _db.execute(
-      Sql.named('UPDATE activities SET occupied = occupied + 1 WHERE id = @actId'),
-      parameters: {'actId': activityId},
-    );
-  } catch (_) {}
-
-  // Tambahkan notifikasi pembayaran sukses
-  final userRow = await _db.execute(
-    Sql.named('SELECT display_name FROM users WHERE id = @uid LIMIT 1'),
-    parameters: {'uid': userId},
-  );
-  final userName = userRow.isNotEmpty ? (userRow.first.toColumnMap()['display_name'] as String) : 'Pemain';
-
-  await _db.execute(
-    Sql.named('''
-      INSERT INTO notifications (user_id, title, body, type, action_id)
-      VALUES (@uid, 'Pembayaran Sukses!', @body, 'payment_success', @actId)
-    '''),
-    parameters: {
-      'uid': userId,
-      'body': 'Halo $userName, pembayaran sebesar Rp $amount berhasil dikonfirmasi ($source). Selamat bertanding!',
-      'actId': activityId,
-    },
-  );
-}
-
-String _generateQrisPayload({
-  required String reference,
-  required String activityTitle,
-  required int amount,
-}) {
-  // Standar format QRIS dinamis Indonesia (EMVCo)
-  final amountStr = amount.toString();
-  final amtLen = amountStr.length.toString().padLeft(2, '0');
-  
-  var payload = '00020101021226600016ID.CO.KLIK.QRIS011893600998$reference'
-      '52045999530336054$amtLen$amountStr'
-      '5802ID5910KLIK SPORT6005BOGOR62250721$reference'
-      '6304';
-  
-  // CRC16-CCITT checksum
-  int crc = 0xFFFF;
-  for (int i = 0; i < payload.length; i++) {
-    crc ^= (payload.codeUnitAt(i) << 8);
-    for (int j = 0; j < 8; j++) {
-      if ((crc & 0x8000) != 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
-      } else {
-        crc = (crc << 1) & 0xFFFF;
+Future<Map<String, dynamic>> _reconcilePayment(Map<String, dynamic> row) async {
+  if (row['status'] == 'paid') return row;
+  final reference = row['reference'] as String;
+  final response = await _gateway.status(reference);
+  if (response == null) return row;
+  final status = verifiedQrisStatus(response, reference, row['amount'] as int);
+  if (status == 'paid') {
+    await _db.runTx((tx) async {
+      final locked = await tx.execute(Sql.named('SELECT status FROM checkout_previews WHERE reference = @ref FOR UPDATE'), parameters: {'ref': reference});
+      if (locked.first.toColumnMap()['status'] == 'paid') return;
+      await tx.execute(Sql.named("UPDATE checkout_previews SET status = 'paid' WHERE reference = @ref"), parameters: {'ref': reference});
+      final inserted = await tx.execute(Sql.named("INSERT INTO activity_participants (activity_id,user_id) SELECT @aid,@uid FROM users WHERE id = @uid AND COALESCE(role, 'pemain') <> 'admin' ON CONFLICT DO NOTHING RETURNING id"), parameters: {'aid': row['activity_id'], 'uid': row['user_id']});
+      if (inserted.isNotEmpty) {
+        await tx.execute(Sql.named('UPDATE activities SET occupied = occupied + 1 WHERE id = @aid'), parameters: {'aid': row['activity_id']});
       }
-    }
+      await tx.execute(Sql.named("INSERT INTO notifications (user_id,title,body,type,action_id) VALUES (@uid,'Pembayaran Sukses!',@body,'payment_success',@aid)"), parameters: {'uid': row['user_id'], 'aid': row['activity_id'], 'body': 'Pembayaran Rp ${row['amount']} berhasil diverifikasi Midtrans. Referensi: $reference'});
+    });
+  } else {
+    await _db.execute(Sql.named("UPDATE checkout_previews SET status = @status WHERE reference = @ref AND status <> 'paid'"), parameters: {'status': status, 'ref': reference});
   }
-  final crcHex = crc.toRadixString(16).toUpperCase().padLeft(4, '0');
-  return '$payload$crcHex';
+  return _checkoutRow(reference);
 }
 
 Future<Response> _handleGetCheckout(Request request, String activityId) async {
-  var userId = _extractUserId(request);
-  userId ??= 1; // Fallback ke user 1 (Rizky Saputra) jika belum login agar pengujian checkout selalu lancar
-
-  // Ambil data aktivitas
-  final actResult = await _db.execute(
-    Sql.named('SELECT id, title, price, capacity, occupied, starts_at FROM activities WHERE id = @id LIMIT 1'),
-    parameters: {'id': activityId},
-  );
-  if (actResult.isEmpty) {
-    return _json({'error': 'Aktivitas tidak ditemukan'}, 404);
-  }
-  final act = actResult.first.toColumnMap();
-  final price = act['price'] as int? ?? 0;
-  if (price <= 0) {
-    return _json({'error': 'Aktivitas ini gratis, tidak memerlukan pembayaran'}, 400);
-  }
-
-  // Cek apakah sudah bergabung
-  final joined = await _db.execute(
-    Sql.named('SELECT id FROM activity_participants WHERE activity_id = @actId AND user_id = @uid LIMIT 1'),
-    parameters: {'actId': activityId, 'uid': userId},
-  );
-  if (joined.isNotEmpty) {
-    return _json({
-      'status': 'paid',
-      'message': 'Sudah bergabung',
-      'activityId': activityId,
-      'amount': price,
-    });
-  }
-
-  final now = DateTime.now();
-
-  // Cari pending checkout yang masih valid
-  final existing = await _db.execute(
-    Sql.named('''
-      SELECT reference, activity_id, amount, status, created_at, expires_at, qr_payload
-      FROM checkout_previews
-      WHERE activity_id = @actId AND user_id = @uid AND status = 'pending' AND expires_at > NOW()
-      ORDER BY id DESC LIMIT 1
-    '''),
-    parameters: {'actId': activityId, 'uid': userId},
-  );
-
-  String reference;
-  DateTime expiresAt;
-  DateTime createdAt;
-  String? qrPayload;
-
-  if (existing.isNotEmpty) {
-    final row = existing.first.toColumnMap();
-    reference = row['reference'] as String;
-    createdAt = (row['created_at'] as DateTime).toLocal();
-    expiresAt = (row['expires_at'] as DateTime).toLocal();
-    qrPayload = row['qr_payload'] as String?;
-
-    // Cek status Midtrans secara realtime
-    final midtransStatus = await _checkMidtransStatus(reference);
-    if (midtransStatus != null) {
-      final tStatus = midtransStatus['transaction_status'] as String?;
-      if (tStatus == 'settlement' || tStatus == 'capture') {
-        await _markCheckoutAsPaid(
-          reference: reference,
-          activityId: activityId,
-          userId: userId,
-          amount: price,
-          source: 'Midtrans Settlement Check',
-        );
-        return _json({
-          'status': 'paid',
-          'message': 'Pembayaran berhasil dikonfirmasi',
-          'activityId': activityId,
-          'amount': price,
-          'reference': reference,
-        });
-      }
-    }
-  } else {
-    // Buat referensi checkout baru
-    reference = 'KLIK-${now.millisecondsSinceEpoch}';
-    createdAt = now;
-    expiresAt = now.add(const Duration(minutes: 15));
-
-    // Request QRIS resmi ke Midtrans
-    final midtransRes = await _chargeMidtransQris(
-      reference: reference,
-      amount: price,
-    );
-
-    if (midtransRes != null && midtransRes['qr_string'] != null) {
-      qrPayload = midtransRes['qr_string'] as String;
-    } else {
-      // Fallback format EMVCo jika request gateway gagal
-      qrPayload = _generateQrisPayload(
-        reference: reference,
-        activityTitle: act['title'] as String? ?? 'KLIK Activity',
-        amount: price,
-      );
-    }
-
-    await _db.execute(
-      Sql.named('''
-        INSERT INTO checkout_previews (reference, activity_id, user_id, amount, status, created_at, expires_at, qr_payload)
-        VALUES (@ref, @actId, @uid, @amount, 'pending', @createdAt, @expiresAt, @qrPayload)
-      '''),
-      parameters: {
-        'ref': reference,
-        'actId': activityId,
-        'uid': userId,
-        'amount': price,
-        'createdAt': createdAt,
-        'expiresAt': expiresAt,
-        'qrPayload': qrPayload,
-      },
-    );
-  }
-
-  qrPayload ??= _generateQrisPayload(
-    reference: reference,
-    activityTitle: act['title'] as String? ?? 'KLIK Activity',
-    amount: price,
-  );
-
-  return _json({
-    'reference': reference,
-    'activityId': activityId,
-    'amount': price,
-    'status': 'pending',
-    'createdAt': createdAt.toIso8601String(),
-    'expiresAt': expiresAt.toIso8601String(),
-    'qrPayload': qrPayload,
-    'simulatorUrl': 'https://simulator.sandbox.midtrans.com/qris/index',
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login untuk melakukan pembayaran.'}, 401);
+  if (await _isAdminUser(userId)) return _json({'error': 'Admin tidak dapat bergabung atau membuka pembayaran kegiatan.'}, 403);
+  final key = '$userId/$activityId';
+  final active = _checkoutRequests[key];
+  if (active != null) return _paymentResponse(() => active);
+  final future = _openPayment(userId, activityId);
+  _checkoutRequests[key] = future;
+  return _paymentResponse(() async {
+    try { return await future; } finally { _checkoutRequests.remove(key); }
   });
+}
+
+Future<Map<String, dynamic>> _openPayment(int userId, String activityId) async {
+  if (_gateway.serverKey.trim().isEmpty) throw const PaymentError('Server Key Midtrans belum dikonfigurasi.', 503);
+  var pending = await _db.execute(Sql.named("SELECT * FROM checkout_previews WHERE activity_id = @aid AND user_id = @uid AND status = 'pending' AND payment_environment = @env ORDER BY id DESC LIMIT 1"), parameters: {'aid': activityId, 'uid': userId, 'env': _paymentEnvironment});
+  if (pending.isEmpty) {
+    final paid = await _db.execute(Sql.named("SELECT * FROM checkout_previews WHERE activity_id = @aid AND user_id = @uid AND status = 'paid' AND payment_environment = @env ORDER BY id DESC LIMIT 1"), parameters: {'aid': activityId, 'uid': userId, 'env': _paymentEnvironment});
+    if (paid.isNotEmpty) return _checkoutJson(paid.first.toColumnMap());
+  }
+  Map<String, dynamic>? row;
+  if (pending.isNotEmpty) {
+    row = await _reconcilePayment(pending.first.toColumnMap());
+    if (row['status'] == 'paid') return _checkoutJson(row);
+    if (row['status'] != 'pending') row = null;
+    if (row != null && !(row['expires_at'] as DateTime).isAfter(DateTime.now())) {
+      throw const PaymentError('QR sebelumnya sedang menunggu status kedaluwarsa dari Midtrans. Periksa kembali sebentar lagi.', 409);
+    }
+  }
+  row ??= await _db.runTx((tx) async {
+    final activities = await tx.execute(Sql.named('SELECT * FROM activities WHERE id = @aid FOR UPDATE'), parameters: {'aid': activityId});
+    if (activities.isEmpty) throw const PaymentError('Aktivitas tidak ditemukan.', 404);
+    final act = activities.first.toColumnMap();
+    if ((act['price'] as int) <= 0) throw const PaymentError('Aktivitas ini tidak memerlukan pembayaran.', 400);
+    if (!(act['starts_at'] as DateTime).isAfter(DateTime.now())) throw const PaymentError('Aktivitas sudah dimulai.', 409);
+    final joined = await tx.execute(Sql.named('SELECT id FROM activity_participants WHERE activity_id = @aid AND user_id = @uid'), parameters: {'aid': activityId, 'uid': userId});
+    if (joined.isNotEmpty) throw const PaymentError('Kamu sudah terdaftar dalam aktivitas ini.', 409);
+    final reserved = await tx.execute(Sql.named("SELECT COUNT(*) AS count FROM checkout_previews WHERE activity_id = @aid AND status = 'pending' AND payment_environment = @env AND expires_at > NOW()"), parameters: {'aid': activityId, 'env': _paymentEnvironment});
+    if ((act['occupied'] as int) + (reserved.first.toColumnMap()['count'] as int) >= (act['capacity'] as int)) throw const PaymentError('Slot aktivitas sudah penuh atau sedang dipesan.', 409);
+    final now = DateTime.now().toUtc();
+    final reference = 'KLIK-${now.microsecondsSinceEpoch}-${Random.secure().nextInt(0x7fffffff).toRadixString(16)}';
+    final rows = await tx.execute(Sql.named("INSERT INTO checkout_previews (reference,activity_id,user_id,amount,status,created_at,expires_at,payment_environment) VALUES (@ref,@aid,@uid,@amount,'pending',@created,@expires,@env) RETURNING *"), parameters: {'ref': reference, 'aid': activityId, 'uid': userId, 'amount': act['price'], 'created': now, 'expires': now.add(const Duration(minutes: 15)), 'env': _paymentEnvironment});
+    return rows.first.toColumnMap();
+  });
+  var payment = row!;
+  if ((payment['qr_payload'] as String?)?.isNotEmpty != true && (payment['qr_image_url'] as String?)?.isNotEmpty != true) {
+    // Persist reference before charging so a timeout can be recovered using GET Status.
+    final reference = payment['reference'] as String;
+    final existing = await _gateway.status(reference);
+    final charge = existing ?? await _gateway.charge(reference, payment['amount'] as int);
+    verifiedQrisStatus(charge, reference, payment['amount'] as int);
+    final qr = charge['qr_string'] as String?;
+    final image = midtransQrImage(charge);
+    if ((qr == null || qr.isEmpty) && image == null) throw const PaymentError('Midtrans belum mengembalikan kode QR. Coba buka pembayaran kembali.');
+    final expiry = charge['expiry_time'] as String?;
+    final expiresAt = expiry == null ? payment['expires_at'] as DateTime : DateTime.parse('${expiry.replaceFirst(' ', 'T')}+07:00').toUtc();
+    await _db.execute(Sql.named('UPDATE checkout_previews SET qr_payload = @qr, qr_image_url = @image, expires_at = @expires WHERE reference = @ref'), parameters: {'qr': qr, 'image': image, 'expires': expiresAt, 'ref': reference});
+    payment = await _checkoutRow(reference);
+  }
+  return _checkoutJson(payment);
 }
 
 Future<Response> _handleCheckPaymentStatus(Request request, String reference) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login untuk memeriksa pembayaran.'}, 401);
+  return _paymentResponse(() async => _checkoutJson(await _reconcilePayment(await _checkoutRow(reference, userId: userId))));
+}
 
-  final rowRes = await _db.execute(
-    Sql.named('SELECT id, activity_id, amount, status, user_id, expires_at FROM checkout_previews WHERE reference = @ref LIMIT 1'),
-    parameters: {'ref': reference},
-  );
-  if (rowRes.isEmpty) {
-    return _json({'error': 'Transaksi tidak ditemukan'}, 404);
-  }
-  final checkout = rowRes.first.toColumnMap();
-  final activityId = checkout['activity_id'] as String;
-
-  if (checkout['status'] == 'paid' || checkout['status'] == 'demo_confirmed') {
-    return _json({
-      'status': 'paid',
-      'activityId': activityId,
-      'reference': reference,
-      'amount': checkout['amount'],
-    });
-  }
-
-  // Cek status ke Midtrans
-  final midtransStatus = await _checkMidtransStatus(reference);
-  if (midtransStatus != null) {
-    final tStatus = midtransStatus['transaction_status'] as String?;
-    if (tStatus == 'settlement' || tStatus == 'capture') {
-      await _markCheckoutAsPaid(
-        reference: reference,
-        activityId: activityId,
-        userId: checkout['user_id'] as int,
-        amount: checkout['amount'] as int,
-        source: 'Midtrans Settlement Check',
-      );
-      return _json({
-        'status': 'paid',
-        'activityId': activityId,
-        'reference': reference,
-        'amount': checkout['amount'],
-      });
-    }
-  }
-
-  return _json({
-    'status': checkout['status'],
-    'activityId': activityId,
-    'reference': reference,
-    'amount': checkout['amount'],
+Future<Response> _handleConfirmCheckout(Request request, String reference) async {
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login untuk memeriksa pembayaran.'}, 401);
+  return _paymentResponse(() async {
+    final row = await _reconcilePayment(await _checkoutRow(reference, userId: userId));
+    return {..._checkoutJson(row), 'success': row['status'] == 'paid'};
   });
 }
 
-Future<Response> _handleMidtransWebhook(Request request) async {
-  try {
-    final bodyStr = await request.readAsString();
-    final body = jsonDecode(bodyStr) as Map<String, dynamic>;
-    final orderId = body['order_id'] as String?;
-    final transactionStatus = body['transaction_status'] as String?;
-    final statusCode = body['status_code'] as String?;
-
-    print('🔔 Midtrans Webhook: order_id=$orderId, status=$transactionStatus, code=$statusCode');
-
-    if (orderId != null && (transactionStatus == 'settlement' || transactionStatus == 'capture')) {
-      final rowRes = await _db.execute(
-        Sql.named('SELECT id, activity_id, user_id, amount, status FROM checkout_previews WHERE reference = @ref LIMIT 1'),
-        parameters: {'ref': orderId},
-      );
-      if (rowRes.isNotEmpty) {
-        final checkout = rowRes.first.toColumnMap();
-        if (checkout['status'] != 'paid') {
-          await _markCheckoutAsPaid(
-            reference: orderId,
-            activityId: checkout['activity_id'] as String,
-            userId: checkout['user_id'] as int,
-            amount: (checkout['amount'] as num).toInt(),
-            source: 'Midtrans Webhook',
-          );
-        }
-      }
-    }
-    return _json({'status': 'ok'});
-  } catch (e) {
-    print('❌ Error handling Midtrans webhook: $e');
-    return _json({'error': e.toString()}, 500);
-  }
-}
-
-Future<Response> _handleConfirmCheckout(
-  Request request,
-  String reference,
-) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
-
-  // Ambil data checkout
-  final rowRes = await _db.execute(
-    Sql.named('SELECT id, activity_id, amount, status, expires_at FROM checkout_previews WHERE reference = @ref LIMIT 1'),
-    parameters: {'ref': reference},
-  );
-  if (rowRes.isEmpty) {
-    return _json({'error': 'Transaksi pembayaran tidak ditemukan'}, 404);
-  }
-  final checkout = rowRes.first.toColumnMap();
-  final activityId = checkout['activity_id'] as String;
-
-  if (checkout['status'] == 'paid' || checkout['status'] == 'demo_confirmed') {
-    return _json({
-      'success': true,
-      'status': 'paid',
-      'message': 'Pembayaran sudah terkonfirmasi',
-      'activityId': activityId,
-      'reference': reference,
-      'amount': checkout['amount'],
-    });
-  }
-
-  final expiresAt = checkout['expires_at'] as DateTime;
-  if (DateTime.now().isAfter(expiresAt)) {
-    return _json({'error': 'Kode pembayaran sudah kedaluwarsa. Silakan buat QR baru.'}, 400);
-  }
-
-  // Cek status ke Midtrans
-  final midtransStatus = await _checkMidtransStatus(reference);
-  final isSettlement = midtransStatus != null &&
-      (midtransStatus['transaction_status'] == 'settlement' ||
-          midtransStatus['transaction_status'] == 'capture');
-
-  await _markCheckoutAsPaid(
-    reference: reference,
-    activityId: activityId,
-    userId: userId,
-    amount: checkout['amount'] as int,
-    source: isSettlement ? 'Midtrans QRIS' : 'Konfirmasi Pembayaran (Midtrans Sandbox)',
-  );
-
-  return _json({
-    'success': true,
-    'status': 'paid',
-    'message': 'Pembayaran berhasil dikonfirmasi!',
-    'activityId': activityId,
-    'reference': reference,
-    'amount': checkout['amount'],
-  });
-}
-
-Future<Response> _handlePublicPayPage(Request request, String reference) async {
-  final rowRes = await _db.execute(
-    Sql.named('''
-      SELECT cp.id, cp.activity_id, cp.amount, cp.status, a.title, a.venue
-      FROM checkout_previews cp
-      JOIN activities a ON a.id = cp.activity_id
-      WHERE cp.reference = @ref LIMIT 1
-    '''),
-    parameters: {'ref': reference},
-  );
-
-  if (rowRes.isEmpty) {
-    return Response.notFound(
-      '<html><body style="font-family:sans-serif;text-align:center;padding:40px;"><h2>Transaksi tidak ditemukan atau sudah kedaluwarsa.</h2></body></html>',
-      headers: {'content-type': 'text/html; charset=utf-8'},
-    );
-  }
-
-  final row = rowRes.first.toColumnMap();
-  final title = row['title'] as String;
-  final venue = row['venue'] as String;
-  final amount = row['amount'] as int;
-  final status = row['status'] as String;
-
-  if (status == 'paid') {
-    return Response.ok(
-      '''
-<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pembayaran Berhasil - KLIK</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0F110E; color: #fff; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-    .card { background: #181B15; border-radius: 20px; padding: 32px 24px; text-align: center; max-width: 400px; width: 100%; border: 1px solid #282D22; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
-    .icon { width: 70px; height: 70px; background: #1B3820; color: #4CAF50; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 36px; margin: 0 auto 20px; }
-    h2 { margin: 0 0 10px; font-size: 24px; }
-    p { color: #8C9482; font-size: 14px; margin: 0 0 20px; line-height: 1.5; }
-    .badge { display: inline-block; background: #23351C; color: #6FCF97; font-weight: 700; padding: 6px 14px; border-radius: 20px; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon">✓</div>
-    <h2>Pembayaran Lunas!</h2>
-    <p>Terima kasih, pembayaran sebesar <b>Rp $amount</b> untuk kegiatan <b>$title</b> telah selesai. Kembali ke aplikasi KLIK untuk melihat tiket kamu.</p>
-    <div class="badge">TERVERIFIKASI SISTEM</div>
-  </div>
-</body>
-</html>
-''',
-      headers: {'content-type': 'text/html; charset=utf-8'},
-    );
-  }
-
-  return Response.ok(
-    '''
-<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Simulasi Pembayaran QRIS - KLIK</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0F110E; color: #fff; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-    .card { background: #181B15; border-radius: 24px; padding: 32px 24px; max-width: 400px; width: 100%; border: 1px solid #282D22; box-shadow: 0 12px 40px rgba(0,0,0,0.6); }
-    .header { text-align: center; margin-bottom: 24px; }
-    .qris-logo { display: inline-block; background: #E31E24; color: #fff; font-weight: 900; padding: 4px 12px; border-radius: 6px; font-size: 16px; letter-spacing: 1.5px; }
-    .subtitle { font-size: 11px; color: #8C9482; margin-top: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; }
-    .amount-box { background: #21251D; border-radius: 16px; padding: 20px; text-align: center; margin-bottom: 24px; }
-    .amount-label { font-size: 12px; color: #8C9482; margin-bottom: 6px; }
-    .amount { font-size: 32px; font-weight: 800; color: #FF8D28; }
-    .details { margin-bottom: 24px; font-size: 13px; }
-    .row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #252A20; }
-    .row span:first-child { color: #8C9482; }
-    .row span:last-child { font-weight: 600; }
-    .btn { display: block; width: 100%; background: #FF8D28; color: #171B12; font-size: 16px; font-weight: 800; text-align: center; padding: 16px; border-radius: 14px; border: none; cursor: pointer; transition: 0.2s; box-sizing: border-box; }
-    .btn:hover { background: #FFA34D; }
-    .note { text-align: center; font-size: 11px; color: #62685B; margin-top: 14px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
-      <div class="qris-logo">QRIS</div>
-      <div class="subtitle">Simulasi Pembayaran Uji Coba</div>
-    </div>
-    <div class="amount-box">
-      <div class="amount-label">TOTAL TAGIHAN</div>
-      <div class="amount">Rp $amount</div>
-    </div>
-    <div class="details">
-      <div class="row">
-        <span>Kegiatan</span>
-        <span>$title</span>
-      </div>
-      <div class="row">
-        <span>Lokasi</span>
-        <span>$venue</span>
-      </div>
-      <div class="row">
-        <span>No. Referensi</span>
-        <span style="font-family: monospace;">$reference</span>
-      </div>
-    </div>
-    <form method="POST" action="/api/pay/$reference/submit">
-      <button type="submit" class="btn">Bayar Sekarang (Percobaan)</button>
-    </form>
-    <div class="note">Ini adalah mode simulasi percobaan langsung yang terhubung ke database.</div>
-  </div>
-</body>
-</html>
-''',
-    headers: {'content-type': 'text/html; charset=utf-8'},
-  );
-}
-
-Future<Response> _handlePublicPaySubmit(Request request, String reference) async {
-  // Ambil data checkout
-  final rowRes = await _db.execute(
-    Sql.named('SELECT id, activity_id, user_id, amount, status FROM checkout_previews WHERE reference = @ref LIMIT 1'),
-    parameters: {'ref': reference},
-  );
-  if (rowRes.isEmpty) return Response.notFound('Transaksi tidak ditemukan');
-  final checkout = rowRes.first.toColumnMap();
-  final activityId = checkout['activity_id'] as String;
-  final userId = checkout['user_id'] as int;
-
-  // Update status checkout menjadi 'paid'
-  await _db.execute(
-    Sql.named("UPDATE checkout_previews SET status = 'paid' WHERE reference = @ref"),
-    parameters: {'ref': reference},
-  );
-
-  // Daftarkan user ke activity_participants (jika belum)
-  try {
-    await _db.execute(
-      Sql.named('''
-        INSERT INTO activity_participants (activity_id, user_id)
-        VALUES (@actId, @uid)
-        ON CONFLICT DO NOTHING
-      '''),
-      parameters: {'actId': activityId, 'uid': userId},
-    );
-
-    // Tambah occupied counter
-    await _db.execute(
-      Sql.named('UPDATE activities SET occupied = occupied + 1 WHERE id = @actId'),
-      parameters: {'actId': activityId},
-    );
-  } catch (_) {}
-
-  // Tambahkan notifikasi pembayaran sukses
-  final userRow = await _db.execute(
-    Sql.named('SELECT display_name FROM users WHERE id = @uid LIMIT 1'),
-    parameters: {'uid': userId},
-  );
-  final userName = userRow.isNotEmpty ? (userRow.first.toColumnMap()['display_name'] as String) : 'Pemain';
-
-  await _db.execute(
-    Sql.named('''
-      INSERT INTO notifications (user_id, title, body, type, action_id)
-      VALUES (@uid, 'Pembayaran Sukses!', @body, 'payment_success', @actId)
-    '''),
-    parameters: {
-      'uid': userId,
-      'body': 'Halo $userName, pembayaran sebesar Rp ${(checkout['amount'] as int).toString()} berhasil dikonfirmasi via Scan QRIS. Selamat bertanding!',
-      'actId': activityId,
-    },
-  );
-
-  return Response.found('/api/pay/$reference');
-}
+Future<Response> _handleMidtransWebhook(Request request) => _paymentResponse(() async {
+  Map<String, dynamic> body;
+  try { body = jsonDecode(await request.readAsString()) as Map<String, dynamic>; }
+  catch (_) { throw const PaymentError('Notifikasi tidak valid.', 400); }
+  final reference = body['order_id'];
+  if (reference is! String || reference.isEmpty) throw const PaymentError('Referensi tidak valid.', 400);
+  // Do not trust notification status/signature alone: authenticate using Midtrans GET Status.
+  await _reconcilePayment(await _checkoutRow(reference));
+  return {'status': 'ok'};
+});
 
 // ════════════════════════════════════════════════════════════
 // 8. MATCH SCORES HANDLERS (Dual-Captain Verification)
@@ -1955,6 +1525,7 @@ Future<Response> _handlePublicPaySubmit(Request request, String reference) async
 Future<Response> _handleSubmitScore(Request request, String activityId) async {
   final userId = _extractUserId(request);
   if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+  if (await _isAdminUser(userId)) return _json({'error': 'Admin hanya dapat melihat hasil pertandingan.'}, 403);
 
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final scoreA = body['scoreA'] as int?;
@@ -2088,6 +1659,7 @@ Future<Response> _handleRegisterMatchTeam(
 ) async {
   final userId = _extractUserId(request);
   if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+  if (await _isAdminUser(userId)) return _json({'error': 'Admin tidak dapat mendaftarkan tim pertandingan.'}, 403);
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final name = (body['name'] as String?)?.trim() ?? '';
   if (name.isEmpty || name.length > 60) {
@@ -2838,35 +2410,6 @@ Future<Response> _handleFullSync(Request request) async {
   var notificationsList = <Map<String, dynamic>>[];
 
   {
-    // Cek apakah ada checkout pending yang sudah sukses di Midtrans
-    try {
-      final pendingCheckouts = await _db.execute(
-        Sql.named('''
-          SELECT reference, activity_id, amount
-          FROM checkout_previews
-          WHERE user_id = @uid AND status = 'pending' AND expires_at > NOW()
-        '''),
-        parameters: {'uid': userId},
-      );
-      for (final p in pendingCheckouts) {
-        final pMap = p.toColumnMap();
-        final pRef = pMap['reference'] as String;
-        final mStatus = await _checkMidtransStatus(pRef);
-        if (mStatus != null &&
-            (mStatus['transaction_status'] == 'settlement' ||
-                mStatus['transaction_status'] == 'capture')) {
-          final actId = pMap['activity_id'] as String;
-          await _markCheckoutAsPaid(
-            reference: pRef,
-            activityId: actId,
-            userId: userId,
-            amount: pMap['amount'] as int,
-            source: 'Midtrans Settlement Sync',
-          );
-        }
-      }
-    } catch (_) {}
-
     // Joined activities
     final jRows = await _db.execute(
       Sql.named(
@@ -3151,10 +2694,31 @@ Future<Response> _handleAdminDeleteActivity(Request request, String actId) async
   }
 }
 
+Future<bool> _isAdminUser(int userId) async {
+  final rows = await _db.execute(
+    Sql.named('SELECT role FROM users WHERE id = @uid'),
+    parameters: {'uid': userId},
+  );
+  return rows.isNotEmpty && rows.first.toColumnMap()['role'] == 'admin';
+}
+
+Future<Response?> _requireVenueOwner(int userId) async {
+  final rows = await _db.execute(
+    Sql.named('SELECT role FROM users WHERE id = @uid'),
+    parameters: {'uid': userId},
+  );
+  if (rows.isEmpty || rows.first.toColumnMap()['role'] != 'pemilik') {
+    return _json({'error': 'Fitur ini hanya tersedia untuk pemilik lapangan.'}, 403);
+  }
+  return null;
+}
+
 Future<Response> _handleOwnerGetVenues(Request request) async {
   try {
-    var userId = _extractUserId(request);
-    userId ??= 1;
+    final userId = _extractUserId(request);
+    if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+    final denied = await _requireVenueOwner(userId);
+    if (denied != null) return denied;
     final rows = await _db.execute(
       Sql.named('SELECT * FROM venues WHERE owner_user_id = @uid ORDER BY id DESC'),
       parameters: {'uid': userId},
@@ -3168,8 +2732,10 @@ Future<Response> _handleOwnerGetVenues(Request request) async {
 
 Future<Response> _handleOwnerGetBookings(Request request) async {
   try {
-    var userId = _extractUserId(request);
-    userId ??= 1;
+    final userId = _extractUserId(request);
+    if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+    final denied = await _requireVenueOwner(userId);
+    if (denied != null) return denied;
     final rows = await _db.execute(
       Sql.named('''
         SELECT vb.id, vb.venue_id, v.name as venue_name, v.sport, vb.user_id,

@@ -39,7 +39,7 @@ class WelcomeScreen extends StatelessWidget {
       ),
       KButton(
         'Masuk',
-        onPressed: () => context.push('/login'),
+        onPressed: () => context.push('/intro'),
       ),
       KButton(
         'Daftar Akun Baru',
