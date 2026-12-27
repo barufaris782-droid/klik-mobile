@@ -129,10 +129,7 @@ class LocalState extends AsyncNotifier<Map<String, dynamic>> {
   });
 
   Future<void> switchRole(String role) async {
-    try {
-      final client = ref.read(authApiClientProvider);
-      await client.switchRole(role);
-    } catch (_) {}
+    await ref.read(authApiClientProvider).switchRole(role);
     await change((j) => j['role'] = role);
   }
 
@@ -338,15 +335,14 @@ class LocalState extends AsyncNotifier<Map<String, dynamic>> {
     final list = (currentState?['communities'] as List?)?.cast<String>() ?? [];
     final isJoined = list.contains(sport);
 
-    // Kirim request ke backend PostgreSQL
-    try {
-      final api = ref.read(authApiClientProvider);
+    final api = ref.read(authApiClientProvider);
+    if (api.token != null) {
       if (isJoined) {
         await api.leaveCommunity(sport);
       } else {
         await api.joinCommunity(sport);
       }
-    } catch (_) {}
+    }
 
     await change((j) {
       final comms = j['communities'] as List;

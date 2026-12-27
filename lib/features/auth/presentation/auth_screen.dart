@@ -19,10 +19,12 @@ class AuthScreen extends ConsumerStatefulWidget {
 class _AuthScreenState extends ConsumerState<AuthScreen> {
   final form = GlobalKey<FormState>();
   final email = TextEditingController(),
+      resetCode = TextEditingController(),
       password = TextEditingController(),
       name = TextEditingController(),
       city = TextEditingController();
   bool busy = false, hide = true, detectingLocation = false;
+  bool enteringCode = false;
   String? error, notice;
   String selectedRole = 'pemain';
 
@@ -37,7 +39,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   @override
   void didUpdateWidget(covariant AuthScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.mode == 'register' && (oldWidget.mode != 'register' || city.text.isEmpty)) {
+    if (widget.mode == 'register' &&
+        (oldWidget.mode != 'register' || city.text.isEmpty)) {
       _detectLocation();
     }
   }
@@ -46,8 +49,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     if (detectingLocation) return;
     setState(() => detectingLocation = true);
     try {
-      final detected = await LocationHelper.detectCurrentCity();
-      if (detected != null && detected.isNotEmpty && mounted) {
+      final detected = await LocationHelper.detectCurrentCity().timeout(
+        const Duration(seconds: 10),
+      );
+      if (detected != null &&
+          detected.isNotEmpty &&
+          mounted &&
+          city.text.isEmpty) {
         setState(() {
           city.text = detected;
         });
@@ -61,6 +69,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   @override
   void dispose() {
     email.dispose();
+    resetCode.dispose();
     password.dispose();
     name.dispose();
     city.dispose();
@@ -73,17 +82,24 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     final register = widget.mode == 'register', reset = widget.mode == 'reset';
     final user = ref.watch(sessionProvider);
     if (user != null && !register && !reset) {
-      final role = (user['role'] as String? ?? ref.watch(localStateProvider).asData?.value['role'] as String? ?? 'pemain').toLowerCase();
+      final role =
+          (user['role'] as String? ??
+                  ref.watch(localStateProvider).asData?.value['role']
+                      as String? ??
+                  'pemain')
+              .toLowerCase();
       final targetTitle = role == 'admin'
           ? 'Masuk ke Panel Pengelola / Admin'
           : role == 'pemilik'
-              ? 'Masuk ke Dashboard Pemilik Lapangan'
-              : 'Kembali ke Beranda';
+          ? 'Masuk ke Dashboard Pemilik Lapangan'
+          : 'Kembali ke Beranda';
 
       return KPage(
         title: 'Akun',
         children: [
-          KCard(child: Text('Masuk sebagai ${user['email'] ?? user['id']} ($role)')),
+          KCard(
+            child: Text('Masuk sebagai ${user['email'] ?? user['id']} ($role)'),
+          ),
           const Text(
             'Akun terhubung ke server KLIK dan tersinkronisasi secara real-time.',
           ),
@@ -162,8 +178,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       helperText: detectingLocation
                           ? 'Sedang mencari posisi GPS...'
                           : (city.text.isNotEmpty
-                              ? 'Lokasi otomatis terdeteksi saat mendaftar'
-                              : 'Otomatis diisi posisi GPS Anda'),
+                                ? 'Lokasi otomatis terdeteksi saat mendaftar'
+                                : 'Otomatis diisi posisi GPS Anda'),
                       prefixIcon: const Icon(Icons.location_on_outlined),
                       suffixIcon: detectingLocation
                           ? const SizedBox(
@@ -199,42 +215,56 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         value: 'pemilik',
                         child: Text('Pemilik Lapangan'),
                       ),
-                      DropdownMenuItem(
-                        value: 'admin',
-                        child: Text('Pengelola / Admin'),
-                      ),
                     ],
-                    onChanged: (v) => setState(() => selectedRole = v ?? 'pemain'),
+                    onChanged: (v) =>
+                        setState(() => selectedRole = v ?? 'pemain'),
                   ),
                   const SizedBox(height: 16),
                 ],
-                TextFormField(
-                  controller: email,
-                  validator: emailError,
-                  keyboardType: TextInputType.emailAddress,
-                  autocorrect: false,
-                  autofillHints: const [AutofillHints.email],
-                  decoration: const InputDecoration(labelText: 'Email'),
-                ),
+                if (enteringCode)
+                  TextFormField(
+                    key: const ValueKey('reset-code'),
+                    controller: resetCode,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    validator: (value) => (value?.trim().length ?? 0) < 32
+                        ? 'Masukkan kode pemulihan dari email'
+                        : null,
+                    decoration: const InputDecoration(
+                      labelText: 'Kode pemulihan',
+                    ),
+                  )
+                else
+                  TextFormField(
+                    key: const ValueKey('email'),
+                    controller: email,
+                    validator: emailError,
+                    keyboardType: TextInputType.emailAddress,
+                    autocorrect: false,
+                    autofillHints: const [AutofillHints.email],
+                    decoration: const InputDecoration(labelText: 'Email'),
+                  ),
                 const SizedBox(height: 16),
-                if (!reset)
+                if (!reset || enteringCode)
                   TextFormField(
                     controller: password,
                     obscureText: hide,
                     autocorrect: false,
                     enableSuggestions: false,
                     autofillHints: [
-                      register
+                      register || enteringCode
                           ? AutofillHints.newPassword
                           : AutofillHints.password,
                     ],
                     validator: (v) => v == null || v.isEmpty
                         ? 'Kata sandi wajib diisi'
-                        : register && v.length < 8
+                        : (register || enteringCode) && v.length < 8
                         ? 'Gunakan minimal 8 karakter'
                         : null,
                     decoration: InputDecoration(
-                      labelText: 'Kata sandi',
+                      labelText: enteringCode
+                          ? 'Kata sandi baru'
+                          : 'Kata sandi',
                       suffixIcon: IconButton(
                         tooltip: hide
                             ? 'Tampilkan kata sandi'
@@ -259,7 +289,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           ),
         if (notice != null) KCard(child: Text(notice!)),
         KButton(
-          reset
+          enteringCode
+              ? 'Simpan kata sandi baru'
+              : reset
               ? 'Kirim email pemulihan'
               : register
               ? 'Daftar'
@@ -276,38 +308,47 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   });
                   try {
                     final api = ref.read(authApiClientProvider);
-                    if (reset) {
-                      // TODO: implement reset password endpoint
+                    if (enteringCode) {
+                      await api.confirmPasswordReset(
+                        resetCode.text.trim(),
+                        password.text,
+                      );
                       if (context.mounted) {
-                        setState(
-                          () => notice = 'Jika email terdaftar, petunjuk pemulihan akan dikirim ke kotak masuk.',
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Kata sandi berhasil diubah.'),
+                          ),
                         );
+                        context.go('/login');
+                      }
+                    } else if (reset) {
+                      await api.requestPasswordReset(email.text.trim());
+                      if (context.mounted) {
+                        setState(() {
+                          enteringCode = true;
+                          notice = 'Jika email terdaftar, cek kotak masuk. Kode berlaku 30 menit.';
+                        });
                       }
                     } else if (register) {
-                      var effectiveCity = city.text.trim();
-                      if (effectiveCity.isEmpty) {
-                        final detected =
-                            await LocationHelper.detectCurrentCity();
-                        effectiveCity = (detected != null && detected.isNotEmpty)
-                            ? detected
-                            : 'Bogor';
-                        city.text = effectiveCity;
-                      }
                       final userData = await api.register(
                         email: email.text.trim(),
                         password: password.text,
                         displayName: name.text.trim(),
-                        city: effectiveCity,
+                        city: city.text.trim(),
                         role: selectedRole,
                       );
                       ref.read(sessionProvider.notifier).state = userData;
                       final syncData = await api.fetchSync();
                       if (syncData != null) {
-                        await ref.read(localStateProvider.notifier).syncWithServer(syncData);
+                        await ref
+                            .read(localStateProvider.notifier)
+                            .syncWithServer(syncData);
                       }
                       await ref.read(localStateProvider.notifier).start();
                       if (context.mounted) {
-                        final effectiveRole = (userData['role'] as String? ?? selectedRole).toLowerCase();
+                        final effectiveRole =
+                            (userData['role'] as String? ?? selectedRole)
+                                .toLowerCase();
                         if (effectiveRole == 'admin') {
                           context.go('/admin');
                         } else if (effectiveRole == 'pemilik') {
@@ -324,12 +365,15 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       ref.read(sessionProvider.notifier).state = userData;
                       final syncData = await api.fetchSync();
                       if (syncData != null) {
-                        await ref.read(localStateProvider.notifier).syncWithServer(syncData);
+                        await ref
+                            .read(localStateProvider.notifier)
+                            .syncWithServer(syncData);
                       }
                       await ref.read(localStateProvider.notifier).start();
                       if (context.mounted) {
-                        final syncedRole = ref.read(localStateProvider).asData?.value['role'] as String?;
-                        final effectiveRole = (syncedRole ?? userData['role'] as String? ?? 'pemain').toLowerCase();
+                        final effectiveRole =
+                            (userData['role'] as String? ?? 'pemain')
+                                .toLowerCase();
                         if (effectiveRole == 'admin') {
                           context.go('/admin');
                         } else if (effectiveRole == 'pemilik') {
@@ -341,7 +385,12 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                     }
                   } on Exception catch (e) {
                     if (context.mounted) {
-                      setState(() => error = e.toString().replaceFirst('Exception: ', ''));
+                      setState(
+                        () => error = e.toString().replaceFirst(
+                          'Exception: ',
+                          '',
+                        ),
+                      );
                     }
                   } catch (_) {
                     if (context.mounted) {
@@ -354,6 +403,21 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   }
                 },
         ),
+        if (enteringCode)
+          TextButton(
+            onPressed: busy
+                ? null
+                : () {
+                    resetCode.clear();
+                    password.clear();
+                    setState(() {
+                      enteringCode = false;
+                      notice = null;
+                      error = null;
+                    });
+                  },
+            child: const Text('Kirim ulang atau ubah email'),
+          ),
         if (!reset)
           TextButton(
             onPressed: () => context.push('/reset-password'),
@@ -365,6 +429,29 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
             child: Text(
               register ? 'Sudah punya akun? Masuk' : 'Belum punya akun? Daftar',
             ),
+          ),
+        if (!register && !reset)
+          TextButton(
+            onPressed: busy
+                ? null
+                : () async {
+                    final local = ref.read(localStateProvider.notifier);
+                    await perform(
+                      context,
+                      () => local.change((record) {
+                        record['role'] = 'pemain';
+                        record['onboarded'] = true;
+                      }),
+                    );
+                    if (context.mounted &&
+                        ref
+                                .read(localStateProvider)
+                                .requireValue['onboarded'] ==
+                            true) {
+                      context.go('/');
+                    }
+                  },
+            child: const Text('Coba tanpa akun'),
           ),
         const LocalNotice(),
       ],

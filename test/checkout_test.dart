@@ -17,14 +17,15 @@ import 'package:klik_mobile/features/auth/logic/session_provider.dart';
 import 'app_test.dart' show MemoryRepository;
 
 class SandboxApi extends AuthApiClient {
-  SandboxApi() : super('http://unused');
+  SandboxApi({this.activityId = 'test-room'}) : super('http://unused');
+  final String activityId;
   bool paid = false;
   Map<String, dynamic> order(String id) {
     final now = DateTime.now().toUtc();
     return {
       'reference': 'sandbox-order',
       'activityId': id,
-      'amount': 35000,
+      'amount': id == 'event-cilandak' ? 75000 : 35000,
       'status': paid ? 'paid' : 'pending',
       'paymentEnvironment': 'sandbox',
       'createdAt': now.toIso8601String(),
@@ -37,10 +38,10 @@ class SandboxApi extends AuthApiClient {
   Future<Map<String, dynamic>> getCheckout(String id) async => order(id);
   @override
   Future<Map<String, dynamic>> confirmCheckout(String reference) async =>
-      order('test-room');
+      order(activityId);
   @override
   Future<Map<String, dynamic>> checkPaymentStatus(String reference) async =>
-      order('test-room');
+      order(activityId);
 }
 
 final sandboxApi = SandboxApi();

@@ -39,6 +39,9 @@ jobs:
           flutter config --android-sdk "$ANDROID_HOME"
       - name: Resolve dependencies
         run: flutter pub get
+      - name: Resolve backend dependencies
+        working-directory: server
+        run: dart pub get
       - name: Analyze source
         run: flutter analyze
       - name: Check business rules and persistence

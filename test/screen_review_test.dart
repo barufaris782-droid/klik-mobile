@@ -14,8 +14,10 @@ import 'package:klik_mobile/data/models/activity.dart';
 import 'package:klik_mobile/data/models/ranked_match.dart';
 import 'package:klik_mobile/data/providers/local_state.dart';
 import 'package:klik_mobile/data/repositories/local_repository.dart';
+import 'package:klik_mobile/features/auth/logic/session_provider.dart';
 
 import 'app_test.dart' show MemoryRepository;
+import 'checkout_test.dart' show SandboxApi;
 
 void main() {
   testWidgets('render principal routes in both themes and large text', (
@@ -55,11 +57,15 @@ void main() {
     });
     (repository.record['joined'] as List).add('review-long-event');
     const captureKey = ValueKey('review-boundary');
+    final payments = SandboxApi(activityId: 'room-cilandak');
     await tester.pumpWidget(
       RepaintBoundary(
         key: captureKey,
         child: ProviderScope(
-          overrides: [localRepositoryProvider.overrideWithValue(repository)],
+          overrides: [
+            localRepositoryProvider.overrideWithValue(repository),
+            authApiClientProvider.overrideWithValue(payments),
+          ],
           child: const KlikApp(),
         ),
       ),
@@ -232,18 +238,20 @@ void main() {
     await container.read(localStateProvider.notifier).change((j) => j['playerId'] = firstCaptain);
     router.go('/checkout/room-cilandak');
     await tester.pumpAndSettle();
+    payments.paid = true;
     await tester.scrollUntilVisible(
-      find.text('Konfirmasi pembayaran'),
+      find.text('Periksa pembayaran'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('Konfirmasi pembayaran'));
+    await tester.tap(find.text('Periksa pembayaran'));
     await tester.pumpAndSettle();
     expect(
       container.read(localStateProvider).requireValue['joined'],
       contains('room-cilandak'),
     );
     await capture('checkout-confirmed-dark');
+    payments.paid = false;
     tester.view.physicalSize = const Size(320, 568);
     tester.platformDispatcher.textScaleFactorTestValue = 2;
     for (final entry in routes.entries.where(

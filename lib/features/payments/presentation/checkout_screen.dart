@@ -217,8 +217,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> with WidgetsBin
                   ),
                   child: Column(
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        spacing: 8,
                         children: [
                           Text('Total Dibayar', style: textStyle(13, color: secondary(context))),
                           Text(
@@ -228,11 +229,12 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> with WidgetsBin
                         ],
                       ),
                       const Divider(height: 20),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        spacing: 8,
                         children: [
                           Text('Metode', style: textStyle(13, color: secondary(context))),
-                          Row(
+                          Wrap(
                             children: [
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -252,8 +254,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> with WidgetsBin
                         ],
                       ),
                       const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        spacing: 8,
                         children: [
                           Text('No. Referensi', style: textStyle(13, color: secondary(context))),
                           Text(
@@ -263,8 +266,9 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> with WidgetsBin
                         ],
                       ),
                       const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        spacing: 8,
                         children: [
                           Text('Status', style: textStyle(13, color: secondary(context))),
                           Container(

@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:postgres/postgres.dart';
 import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart';
-import '../lib/midtrans.dart';
+import 'package:klik_server/midtrans.dart';
 
 void check(bool condition, String label) {
   if (!condition) throw StateError(label);

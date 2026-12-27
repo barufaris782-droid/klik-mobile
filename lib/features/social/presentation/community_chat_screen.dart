@@ -374,7 +374,7 @@ class _CommunityChatScreenState extends ConsumerState<CommunityChatScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Update otomatis: Event & jadwal mabar ${widget.sport} langsung diinfokan di sini!',
+                    'Simulasi lokal. Pesan dan kartu event hanya terlihat di layar ini.',
                     style: textStyle(11, weight: FontWeight.w600, color: accent),
                   ),
                 ),

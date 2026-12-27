@@ -107,7 +107,8 @@ void main() {
       expect(button.right, closeTo(mode.right, 1));
       expect(card.right - button.right, lessThan(20));
     }
-    expect(find.text('Gabung'), findsNWidgets(2));
+    expect(find.text('Gabung'), findsOneWidget);
+    expect(find.text('Lihat'), findsOneWidget);
     expect(find.text('Lihat Detail'), findsNothing);
     expect(tester.takeException(), isNull);
   });

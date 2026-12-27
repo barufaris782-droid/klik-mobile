@@ -44,18 +44,20 @@ class _ActivityDetailScreenState extends ConsumerState<ActivityDetailScreen> {
     });
     try {
       final sync = await ref.read(authApiClientProvider).fetchSync();
-      if (sync == null)
+      if (sync == null) {
         throw StateError(
           'Hasil terbaru belum dapat dimuat. Coba segarkan kembali.',
         );
+      }
       if (!mounted) return;
       await ref.read(localStateProvider.notifier).syncWithServer(sync);
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         setState(
           () => _resultError =
               'Hasil terbaru belum dapat dimuat. Coba segarkan kembali.',
         );
+      }
     } finally {
       if (mounted) setState(() => _refreshingResults = false);
     }

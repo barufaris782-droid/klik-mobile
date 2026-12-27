@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -32,15 +33,20 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
   final ScrollController _scrollController = ScrollController();
   List<Map<String, dynamic>> _messages = [];
   bool _loading = true;
+  bool _fetching = false;
+  bool _sending = false;
+  bool _loadFailed = false;
+  bool _sendFailed = false;
   Timer? _poller;
+  late final LocalState _localState;
 
   @override
   void initState() {
     super.initState();
+    _localState = ref.read(localStateProvider.notifier);
     _loadMessages();
-    // Polling tiap 2.5 detik agar chat bisa saling berbalas secara real-time
     _poller = Timer.periodic(const Duration(milliseconds: 2500), (_) {
-      _pollMessages();
+      _loadMessages();
     });
   }
 
@@ -49,39 +55,54 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
     _poller?.cancel();
     _msgController.dispose();
     _scrollController.dispose();
-    // Sinkronisasi ulang saat keluar dari layar chat agar status unread ter-update
-    ref.read(localStateProvider.notifier).refreshSync();
+    _localState.refreshSync();
     super.dispose();
   }
 
   Future<void> _loadMessages() async {
-    final api = ref.read(authApiClientProvider);
-    final msgs = await api.getDirectMessages(widget.friendId);
-    if (mounted) {
-      setState(() {
-        _messages = msgs;
-        _loading = false;
-      });
-      _scrollToBottom();
-      // Tandai percakapan ini sudah dibaca di local state
-      ref.read(localStateProvider.notifier).markConversationRead(widget.friendId);
-    }
-  }
-
-  Future<void> _pollMessages() async {
-    final api = ref.read(authApiClientProvider);
-    final msgs = await api.getDirectMessages(widget.friendId);
-    if (mounted && msgs.length != _messages.length) {
-      setState(() {
-        _messages = msgs;
-      });
-      _scrollToBottom();
+    if (_fetching || _sending) return;
+    _fetching = true;
+    final previous = _messages;
+    try {
+      final api = ref.read(authApiClientProvider);
+      final messages = await api.getDirectMessages(widget.friendId);
+      if (!mounted || previous != _messages) return;
+      final changed =
+          messages.length != previous.length ||
+          (messages.isNotEmpty && messages.last['id'] != previous.last['id']);
+      if (_loading || _loadFailed || changed) {
+        setState(() {
+          _messages = messages;
+          _loading = false;
+          _loadFailed = false;
+        });
+      }
+      if (changed) _scrollToBottom();
+      final conversations =
+          ref.read(localStateProvider).value?['conversations'] as List?;
+      if (conversations != null &&
+          conversations.any(
+            (entry) =>
+                entry['playerId'] == widget.friendId &&
+                entry['unreadCount'] != 0,
+          )) {
+        await _localState.markConversationRead(widget.friendId);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadFailed = true;
+        });
+      }
+    } finally {
+      _fetching = false;
     }
   }
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      if (mounted && _scrollController.hasClients) {
         _scrollController.animateTo(
           _scrollController.position.maxScrollExtent,
           duration: const Duration(milliseconds: 300),
@@ -93,32 +114,31 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
 
   Future<void> _sendMessage() async {
     final text = _msgController.text.trim();
-    if (text.isEmpty) return;
-
-    _msgController.clear();
-
-    // Optimistic UI update
-    final now = DateTime.now();
-    final tempMsg = {
-      'id': DateTime.now().millisecondsSinceEpoch,
-      'isMe': true,
-      'message': text,
-      'createdAt': now.toIso8601String(),
-    };
+    if (text.isEmpty || _sending) return;
 
     setState(() {
-      _messages.add(tempMsg);
+      _sending = true;
+      _sendFailed = false;
     });
-    _scrollToBottom();
-
     try {
       final api = ref.read(authApiClientProvider);
       final sent = await api.sendDirectMessage(widget.friendId, text);
-      if (sent != null && mounted) {
-        // Otomatis refresh jika ada balasan/id dari database
-        _pollMessages();
+      if (!mounted) return;
+      if (sent == null || sent['id'] == null) {
+        setState(() => _sendFailed = true);
+        return;
       }
-    } catch (_) {}
+      _msgController.clear();
+      setState(() {
+        _messages = [..._messages, sent];
+        _loading = false;
+      });
+      _scrollToBottom();
+    } catch (_) {
+      if (mounted) setState(() => _sendFailed = true);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
   }
 
   @override
@@ -171,139 +191,158 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    'Pesan langsung pribadi dan aman tersimpan di server KLIK',
-                    style: textStyle(11, color: accent, weight: FontWeight.w600),
+                    _loadFailed
+                        ? 'Riwayat gagal dimuat. Memeriksa ulang koneksi…'
+                        : 'Chat pribadi melalui server KLIK',
+                    style: textStyle(
+                      11,
+                      color: accent,
+                      weight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-          // Messages List
+          if (_sendFailed)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(
+                'Pengiriman belum terkonfirmasi. Periksa riwayat sebelum mengirim ulang.',
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
+                : _loadFailed && _messages.isEmpty
+                ? Center(
+                    child: TextButton(
+                      onPressed: _loadMessages,
+                      child: const Text('Coba lagi'),
+                    ),
+                  )
                 : _messages.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          width: 64,
+                          height: 64,
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.12),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Center(
+                            child: Icon(
+                              Icons.chat_bubble_outline_rounded,
+                              size: 32,
+                              color: accent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Belum ada obrolan',
+                          style: textStyle(14, weight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Sapa ${widget.friendName} dan mulai rencanakan mabar!',
+                          style: textStyle(12, color: secondary(context)),
+                        ),
+                      ],
+                    ),
+                  )
+                : ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    itemCount: _messages.length,
+                    itemBuilder: (context, index) {
+                      final msg = _messages[index];
+                      final isMe = msg['isMe'] == true;
+                      final text = msg['message'] as String? ?? '';
+                      final createdStr = msg['createdAt'] as String?;
+                      final timeText = createdStr != null
+                          ? timeLabel(DateTime.parse(createdStr).toLocal())
+                          : '';
+
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          mainAxisAlignment: isMe
+                              ? MainAxisAlignment.end
+                              : MainAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Container(
-                              width: 64,
-                              height: 64,
-                              decoration: BoxDecoration(
-                                color: accent.withValues(alpha: 0.12),
-                                shape: BoxShape.circle,
+                            if (!isMe) ...[
+                              UserAvatar(
+                                name: widget.friendName,
+                                avatarUrl: widget.friendAvatarUrl,
+                                initials: widget.friendInitials,
+                                size: 28,
                               ),
-                              child: const Center(
-                                child: Icon(
-                                  Icons.chat_bubble_outline_rounded,
-                                  size: 32,
-                                  color: accent,
+                              const SizedBox(width: 6),
+                            ],
+                            if (isMe && timeText.isNotEmpty) ...[
+                              Text(
+                                timeText,
+                                style: textStyle(10, color: secondary(context)),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Flexible(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isMe
+                                      ? accent
+                                      : Theme.of(context).colorScheme.surface,
+                                  borderRadius: BorderRadius.only(
+                                    topLeft: const Radius.circular(16),
+                                    topRight: const Radius.circular(16),
+                                    bottomLeft: Radius.circular(isMe ? 16 : 4),
+                                    bottomRight: Radius.circular(isMe ? 4 : 16),
+                                  ),
+                                  border: isMe
+                                      ? null
+                                      : Border.all(
+                                          color: Theme.of(context).dividerColor
+                                              .withValues(alpha: 0.15),
+                                        ),
+                                ),
+                                child: Text(
+                                  text,
+                                  style: textStyle(
+                                    13,
+                                    color: isMe
+                                        ? Colors.white
+                                        : Theme.of(context)
+                                              .colorScheme
+                                              .onSurface,
+                                  ).copyWith(height: 1.35),
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 12),
-                            Text(
-                              'Belum ada obrolan',
-                              style: textStyle(14, weight: FontWeight.w700),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Sapa ${widget.friendName} dan mulai rencanakan mabar!',
-                              style: textStyle(12, color: secondary(context)),
-                            ),
+                            if (!isMe && timeText.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                timeText,
+                                style: textStyle(10, color: secondary(context)),
+                              ),
+                            ],
                           ],
                         ),
-                      )
-                    : ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                        itemCount: _messages.length,
-                        itemBuilder: (context, index) {
-                          final msg = _messages[index];
-                          final isMe = msg['isMe'] == true;
-                          final text = msg['message'] as String? ?? '';
-                          final createdStr = msg['createdAt'] as String?;
-                          final timeText = createdStr != null
-                              ? timeLabel(DateTime.parse(createdStr).toLocal())
-                              : '';
-
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: Row(
-                              mainAxisAlignment: isMe
-                                  ? MainAxisAlignment.end
-                                  : MainAxisAlignment.start,
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                if (!isMe) ...[
-                                  UserAvatar(
-                                    name: widget.friendName,
-                                    avatarUrl: widget.friendAvatarUrl,
-                                    initials: widget.friendInitials,
-                                    size: 28,
-                                  ),
-                                  const SizedBox(width: 6),
-                                ],
-                                if (isMe && timeText.isNotEmpty) ...[
-                                  Text(
-                                    timeText,
-                                    style: textStyle(10, color: secondary(context)),
-                                  ),
-                                  const SizedBox(width: 6),
-                                ],
-                                Flexible(
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 10,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isMe
-                                          ? accent
-                                          : Theme.of(context).colorScheme.surface,
-                                      borderRadius: BorderRadius.only(
-                                        topLeft: const Radius.circular(16),
-                                        topRight: const Radius.circular(16),
-                                        bottomLeft: Radius.circular(isMe ? 16 : 4),
-                                        bottomRight: Radius.circular(isMe ? 4 : 16),
-                                      ),
-                                      border: isMe
-                                          ? null
-                                          : Border.all(
-                                              color: Theme.of(context)
-                                                  .dividerColor
-                                                  .withValues(alpha: 0.15),
-                                            ),
-                                    ),
-                                    child: Text(
-                                      text,
-                                      style: textStyle(
-                                        13,
-                                        color: isMe
-                                            ? Colors.white
-                                            : Theme.of(context)
-                                                .colorScheme
-                                                .onSurface,
-                                      ).copyWith(height: 1.35),
-                                    ),
-                                  ),
-                                ),
-                                if (!isMe && timeText.isNotEmpty) ...[
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    timeText,
-                                    style: textStyle(10, color: secondary(context)),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          );
-                        },
-                      ),
+                      );
+                    },
+                  ),
           ),
           // Input Field
           Container(
@@ -323,6 +362,7 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
                   Expanded(
                     child: TextField(
                       controller: _msgController,
+                      readOnly: _sending,
                       onSubmitted: (_) => _sendMessage(),
                       cursorColor: accent,
                       style: textStyle(13),
@@ -341,8 +381,7 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(24),
                           borderSide: BorderSide(
-                            color: Theme.of(context)
-                                .dividerColor
+                            color: Theme.of(context).dividerColor
                                 .withValues(alpha: 0.25),
                             width: 1,
                           ),
@@ -350,8 +389,7 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(24),
                           borderSide: BorderSide(
-                            color: Theme.of(context)
-                                .dividerColor
+                            color: Theme.of(context).dividerColor
                                 .withValues(alpha: 0.25),
                             width: 1,
                           ),
@@ -372,17 +410,24 @@ class _DirectChatScreenState extends ConsumerState<DirectChatScreen> {
                     borderRadius: BorderRadius.circular(22),
                     elevation: 1,
                     child: InkWell(
-                      onTap: _sendMessage,
+                      onTap: _sending ? null : _sendMessage,
                       borderRadius: BorderRadius.circular(22),
-                      child: const SizedBox(
+                      child: SizedBox(
                         width: 44,
                         height: 44,
                         child: Center(
-                          child: Icon(
-                            Icons.send_rounded,
-                            size: 19,
-                            color: Color(0xFF171B12),
-                          ),
+                          child: _sending
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.send_rounded,
+                                  size: 19,
+                                  color: Color(0xFF171B12),
+                                ),
                         ),
                       ),
                     ),

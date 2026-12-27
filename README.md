@@ -136,7 +136,9 @@ flutter run -d chrome --dart-define-from-file=config.local.json
 
 Tanpa konfigurasi PostgreSQL/API, aplikasi tetap bisa dibuka dengan `flutter run -d chrome` dan **Coba tanpa akun**; data itu hanya tersimpan lokal. API online di HP perlu URL server yang bisa dijangkau HP, bukan `localhost` HP.
 
-Jangan gunakan backend ini untuk produksi: password akun saat ini disimpan sebagai teks biasa, beberapa operasi belum tersambung ke aplikasi, dan rahasia yang pernah masuk ke riwayat Git perlu dirotasi.
+Untuk database lama, jalankan kembali `server/sql/init.sql` agar tabel chat pribadi dan pemulihan akun tersedia. Isi pengaturan SMTP di `server/config.local.json` untuk mengirim kode pemulihan. Pendaftaran publik menyediakan peran pemain dan pemilik lapangan. Pengelola database perlu menetapkan admin pertama melalui kolom `users.role` pada akun yang sudah terdaftar. Admin berikutnya dapat ditetapkan melalui panel pengelola.
+
+Backend masih untuk pengujian. Kata sandi baru disimpan sebagai hash PBKDF2 dan kata sandi lama diperbarui saat login berhasil. Beberapa operasi masih lokal dan rahasia yang pernah masuk ke riwayat Git perlu dirotasi.
 
 
 

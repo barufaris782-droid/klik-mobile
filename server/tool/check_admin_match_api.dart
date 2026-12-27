@@ -47,14 +47,16 @@ Future<void> main() async {
         .transform(const LineSplitter())
         .listen((line) {
           final match = RegExp(r'http://localhost:(\d+)').firstMatch(line);
-          if (match != null && !ready.isCompleted)
+          if (match != null && !ready.isCompleted) {
             ready.complete(int.parse(match[1]!));
+          }
         });
     server.stderr.transform(utf8.decoder).listen((_) {});
     unawaited(
       server.exitCode.then((code) {
-        if (!ready.isCompleted)
+        if (!ready.isCompleted) {
           ready.completeError(StateError('Test API exited with code $code'));
+        }
       }),
     );
     final port = await ready.future.timeout(const Duration(seconds: 30));

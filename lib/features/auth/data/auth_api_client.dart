@@ -64,6 +64,31 @@ class AuthApiClient {
     throw Exception(data['error'] ?? 'Login gagal.');
   }
 
+  Future<void> requestPasswordReset(String email) =>
+      _resetPassword('password-reset', {'email': email}, 202);
+
+  Future<void> confirmPasswordReset(String token, String password) =>
+      _resetPassword('password-reset/confirm', {
+        'token': token,
+        'password': password,
+      }, 200);
+
+  Future<void> _resetPassword(
+    String path,
+    Map<String, String> body,
+    int expectedStatus,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$_baseUrl/api/auth/$path'),
+      headers: _headers,
+      body: jsonEncode(body),
+    ).timeout(const Duration(seconds: 20));
+    final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map;
+    if (response.statusCode != expectedStatus || data['success'] != true) {
+      throw Exception(data['error'] ?? 'Pemulihan akun gagal. Coba lagi.');
+    }
+  }
+
   /// Get current user info using stored token.
   Future<Map<String, dynamic>?> me() async {
     if (_token == null) return null;
@@ -282,18 +307,18 @@ class AuthApiClient {
   }
 
   /// Get direct chat messages with a friend.
-  Future<List<Map<String, dynamic>>> getDirectMessages(String targetPlayerId) async {
-    try {
-      final response = await http.get(
-        Uri.parse('$_baseUrl/api/messages/$targetPlayerId'),
-        headers: _headers,
-      );
-      if (response.statusCode == 200) {
-        final list = jsonDecode(response.body) as List;
-        return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-      }
-    } catch (_) {}
-    return [];
+  Future<List<Map<String, dynamic>>> getDirectMessages(
+    String targetPlayerId,
+  ) async {
+    final response = await http.get(
+      Uri.parse('$_baseUrl/api/messages/${Uri.encodeComponent(targetPlayerId)}'),
+      headers: _headers,
+    ).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw Exception('Riwayat chat gagal dimuat.');
+    }
+    final list = jsonDecode(utf8.decode(response.bodyBytes)) as List;
+    return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
   /// Send direct chat message to a friend.
@@ -302,12 +327,12 @@ class AuthApiClient {
     String message,
   ) async {
     final response = await http.post(
-      Uri.parse('$_baseUrl/api/messages/$targetPlayerId'),
+      Uri.parse('$_baseUrl/api/messages/${Uri.encodeComponent(targetPlayerId)}'),
       headers: _headers,
       body: jsonEncode({'message': message}),
-    );
+    ).timeout(const Duration(seconds: 10));
     if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+      return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     }
     return null;
   }
@@ -327,7 +352,7 @@ class AuthApiClient {
     return [];
   }
 
-  /// Switch current user's role (pemain, pemilik, admin)
+  /// Switch current user's role (pemain, pemilik)
   Future<void> switchRole(String role) async {
     final response = await http.post(
       Uri.parse('$_baseUrl/api/user/role'),
@@ -352,7 +377,7 @@ class AuthApiClient {
         return data['stats'] as Map<String, dynamic>?;
       }
     } catch (_) {}
-    return null;
+    throw StateError('Statistik gagal dimuat. Periksa sesi admin dan koneksi.');
   }
 
   /// Admin: Get list of all users (UC-12)
@@ -368,7 +393,7 @@ class AuthApiClient {
         return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
       }
     } catch (_) {}
-    return [];
+    throw StateError('Daftar pengguna gagal dimuat. Periksa sesi admin dan koneksi.');
   }
 
   /// Admin: Update a user's role (UC-12)

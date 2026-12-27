@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:klik_mobile/app.dart';
+import 'package:klik_mobile/core/routes/app_router.dart';
 import 'package:klik_mobile/data/models/activity.dart';
 import 'package:klik_mobile/data/providers/local_state.dart';
 import 'package:klik_mobile/data/repositories/local_repository.dart';
@@ -118,7 +119,21 @@ void main() {
     final repository = MemoryRepository(onboarded: false)..rejectWrite = true;
     await tester.pumpWidget(app(repository));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Coba tanpa akun'), 200);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(KlikApp)),
+    );
+    container.read(appRouterProvider).go('/login');
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Coba tanpa akun'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     await tester.tap(find.text('Coba tanpa akun'));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('main-navigation')), findsNothing);

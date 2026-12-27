@@ -80,7 +80,7 @@ class _SocialScreenState extends ConsumerState<SocialScreen> {
                 label: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(name),
+                    Flexible(child: Text(name)),
                     if (name == 'Permintaan' && incoming.isNotEmpty) ...[
                       const SizedBox(width: 6),
                       Container(
@@ -382,11 +382,6 @@ class _PlayerTileState extends ConsumerState<PlayerTile> {
                         ),
                       ),
                       onPressed: () {
-                        // Langsung tandai percakapan sebagai sudah dibaca di state lokal
-                        ref
-                            .read(localStateProvider.notifier)
-                            .markConversationRead(p['id'] as String);
-
                         final q = {
                           'name': p['name'] as String? ?? 'Teman',
                           if (p['avatar_url'] != null)

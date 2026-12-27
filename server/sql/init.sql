@@ -141,6 +141,17 @@ CREATE TABLE IF NOT EXISTS friends (
   UNIQUE(user_id, friend_id)
 );
 
+CREATE TABLE IF NOT EXISTS direct_messages (
+  id          SERIAL PRIMARY KEY,
+  sender_id   INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  receiver_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message     TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  is_read     BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_pair_time
+  ON direct_messages(sender_id, receiver_id, created_at DESC, id DESC);
+
 -- 12. COMMUNITIES (keanggotaan komunitas olahraga)
 CREATE TABLE IF NOT EXISTS community_members (
   id          SERIAL PRIMARY KEY,

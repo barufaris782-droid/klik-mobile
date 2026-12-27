@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../lib/midtrans.dart';
+import 'package:klik_server/midtrans.dart';
 
 void check(bool value, String label) {
   if (!value) throw StateError(label);

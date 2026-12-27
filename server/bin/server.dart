@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import '../lib/midtrans.dart';
+import 'package:klik_server/midtrans.dart';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:mailer/mailer.dart';
@@ -24,7 +24,7 @@ Future<void> main() async {
       ? localConfig
       : File('config.json');
   if (!configFile.existsSync()) {
-    print(
+    stderr.writeln(
       '❌ config.local.json tidak ditemukan. Salin config.example.json lalu isi kredensial PostgreSQL.',
     );
     exit(1);
@@ -48,7 +48,7 @@ Future<void> main() async {
     ),
     settings: const ConnectionSettings(sslMode: SslMode.disable),
   );
-  print('✅ Connected to PostgreSQL at $dbHost:$dbPort/$dbName');
+  stdout.writeln('✅ Connected to PostgreSQL at $dbHost:$dbPort/$dbName');
 
   // Idempotent migrations for roles
   try {
@@ -131,10 +131,11 @@ Future<void> main() async {
   final handler = const Pipeline()
       .addMiddleware(_cors())
       .addMiddleware(logRequests())
+      .addMiddleware(_protectAdminRoutes)
       .addHandler(router.call);
 
   final server = await io.serve(handler, '0.0.0.0', serverPort);
-  print('🚀 Server KLIK running on http://localhost:${server.port}');
+  stdout.writeln('🚀 Server KLIK running on http://localhost:${server.port}');
 }
 
 // ════════════════════════════════════════════════════════════
@@ -280,7 +281,10 @@ Future<Response> _handleRegister(Request request) async {
     final city = (body['city'] as String?)?.trim() ?? 'Jakarta Selatan';
     final sport = (body['sport'] as String?)?.trim() ?? 'Futsal';
     final rawRole = (body['role'] as String?)?.trim().toLowerCase() ?? 'pemain';
-    final role = ['pemain', 'pemilik', 'admin'].contains(rawRole) ? rawRole : 'pemain';
+    if (rawRole == 'admin') {
+      return _json({'error': 'Akun admin hanya dapat dibuat oleh pengelola.'}, 403);
+    }
+    final role = rawRole == 'pemilik' ? 'pemilik' : 'pemain';
 
     if (email == null ||
         email.isEmpty ||
@@ -853,8 +857,9 @@ Future<Response> _handleLeaveActivity(Request request, String id) async {
     ),
     parameters: {'id': id, 'userId': userId},
   );
-  if (deleted.isEmpty)
+  if (deleted.isEmpty) {
     return _json({'error': 'Belum bergabung di aktivitas ini'}, 400);
+  }
 
   await _db.execute(
     Sql.named(
@@ -1062,14 +1067,16 @@ Future<Response> _handleCreateVenueBooking(
   );
   if (venue.isEmpty) return _json({'error': 'Lapangan tidak ditemukan.'}, 404);
   final ownerId = venue.first.toColumnMap()['owner_user_id'] as int?;
-  if (ownerId == null)
+  if (ownerId == null) {
     return _json({
       'error': 'Lapangan ini belum dikelola pemilik di KLIK.',
     }, 409);
-  if (ownerId == userId)
+  }
+  if (ownerId == userId) {
     return _json({
       'error': 'Pemilik tidak dapat memesan lapangannya sendiri.',
     }, 400);
+  }
   final endsAt = startsAt.add(Duration(minutes: duration));
   final activityConflict = await _db.execute(
     Sql.named('''
@@ -1129,8 +1136,9 @@ Future<Response> _handleUpdateVenueBooking(
   final userId = _extractUserId(request);
   if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
   final bookingId = int.tryParse(idText);
-  if (bookingId == null)
+  if (bookingId == null) {
     return _json({'error': 'ID pemesanan tidak valid.'}, 400);
+  }
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final status = body['status'] as String?;
   if (!['confirmed', 'rejected'].contains(status)) {
@@ -1145,8 +1153,9 @@ Future<Response> _handleUpdateVenueBooking(
     '''),
     parameters: {'id': bookingId, 'userId': userId, 'status': status},
   );
-  if (updated.isEmpty)
+  if (updated.isEmpty) {
     return _json({'error': 'Permintaan tidak tersedia untuk dikelola.'}, 404);
+  }
   final row = updated.first.toColumnMap();
   final venue = await _db.execute(
     Sql.named('SELECT name FROM venues WHERE id = @id'),
@@ -1181,8 +1190,9 @@ Future<Response> _handleLocateVenue(Request request) async {
     ),
     parameters: {'name': name},
   );
-  if (rows.isEmpty)
+  if (rows.isEmpty) {
     return _json({'error': 'Lapangan belum terdaftar di server.'}, 404);
+  }
   final venue = rows.first.toColumnMap();
   if (venue['latitude'] != null && venue['longitude'] != null) {
     return _json({
@@ -1380,7 +1390,7 @@ Future<Response> _paymentResponse(Future<Map<String, dynamic>> Function() action
   try { return _json(await action()); }
   on PaymentError catch (e) { return _json({'error': e.message}, e.status); }
   catch (e) {
-    print('Payment processing failed: ${e.runtimeType}');
+    stderr.writeln('Payment processing failed: ${e.runtimeType}');
     return _json({'error': 'Pembayaran belum dapat diproses. Coba periksa kembali.'}, 500);
   }
 }
@@ -1552,8 +1562,9 @@ Future<Response> _handleSubmitScore(Request request, String activityId) async {
     '''),
     parameters: {'id': activityId},
   );
-  if (fixture.isEmpty)
+  if (fixture.isEmpty) {
     return _json({'error': 'Pertandingan berperingkat tidak ditemukan.'}, 404);
+  }
   final match = fixture.first.toColumnMap();
   final captainId = await _getPlayerIdForUser(userId);
   if (captainId != match['captain_a'] && captainId != match['captain_b']) {
@@ -1680,8 +1691,9 @@ Future<Response> _handleRegisterMatchTeam(
     '''),
     parameters: {'id': activityId, 'userId': userId},
   );
-  if (rows.isEmpty)
+  if (rows.isEmpty) {
     return _json({'error': 'Pertandingan tidak ditemukan.'}, 404);
+  }
   final match = rows.first.toColumnMap();
   if (match['kind'] != 'room' || match['mode'] != 'Berperingkat') {
     return _json({
@@ -1703,8 +1715,9 @@ Future<Response> _handleRegisterMatchTeam(
     ),
     parameters: {'id': activityId, 'uid': userId},
   );
-  if (joined.isEmpty)
+  if (joined.isEmpty) {
     return _json({'error': 'Gabung ke room terlebih dahulu.'}, 400);
+  }
 
   final teamId = 'team-$activityId-b';
   await _db.execute(
@@ -1727,8 +1740,9 @@ Future<Response> _handleRegisterMatchTeam(
     ),
     parameters: {'teamId': teamId, 'id': activityId},
   );
-  if (linked.isEmpty)
+  if (linked.isEmpty) {
     return _json({'error': 'Slot tim lawan baru saja diambil.'}, 409);
+  }
   return _json({'success': true, 'teamId': teamId}, 201);
 }
 
@@ -1861,8 +1875,9 @@ Future<Response> _handleCancelFriendRequest(Request request) async {
   }
 
   final targetUserId = await _getUserIdForPlayer(targetPlayerId);
-  if (targetUserId == null)
+  if (targetUserId == null) {
     return _json({'error': 'Pemain tidak ditemukan'}, 404);
+  }
 
   await _db.execute(
     Sql.named('''
@@ -1893,24 +1908,24 @@ Future<Response> _handleAcceptFriendRequest(Request request) async {
     return _json({'error': 'Pemain tidak ditemukan'}, 404);
   }
 
-  // Update status to accepted
-  await _db.execute(
+  // Hanya penerima permintaan aktif yang dapat membentuk pertemanan.
+  final accepted = await _db.execute(
     Sql.named('''
-      UPDATE friends SET status = 'accepted' 
-      WHERE user_id = @req AND friend_id = @me
-    '''),
-    parameters: {'req': requesterUserId, 'me': userId},
-  );
-
-  // Insert reciprocal row so both users see each other as friends
-  await _db.execute(
-    Sql.named('''
+      WITH pending AS (
+        UPDATE friends SET status = 'accepted'
+        WHERE user_id = @req AND friend_id = @me AND status = 'pending'
+        RETURNING user_id, friend_id
+      )
       INSERT INTO friends (user_id, friend_id, status)
-      VALUES (@me, @req, 'accepted')
+      SELECT friend_id, user_id, 'accepted' FROM pending
       ON CONFLICT (user_id, friend_id) DO UPDATE SET status = 'accepted'
+      RETURNING id
     '''),
     parameters: {'me': userId, 'req': requesterUserId},
   );
+  if (accepted.isEmpty) {
+    return _json({'error': 'Permintaan pertemanan tidak ditemukan.'}, 404);
+  }
 
   // Get current user's name
   final meRow = await _db.execute(
@@ -1950,8 +1965,9 @@ Future<Response> _handleRejectFriendRequest(Request request) async {
   }
 
   final requesterUserId = await _getUserIdForPlayer(requesterPlayerId);
-  if (requesterUserId == null)
+  if (requesterUserId == null) {
     return _json({'error': 'Pemain tidak ditemukan'}, 404);
+  }
 
   await _db.execute(
     Sql.named('''
@@ -1975,8 +1991,9 @@ Future<Response> _handleRemoveFriend(Request request) async {
   }
 
   final friendUserId = await _getUserIdForPlayer(friendPlayerId);
-  if (friendUserId == null)
+  if (friendUserId == null) {
     return _json({'error': 'Pemain tidak ditemukan'}, 404);
+  }
 
   await _db.execute(
     Sql.named('''
@@ -2099,9 +2116,12 @@ Future<Response> _handleMarkNotificationRead(
 // ════════════════════════════════════════════════════════════
 
 Future<Response> _handleGetConversations(Request request) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+  return _json(await _conversations(userId));
+}
 
+Future<List<Map<String, dynamic>>> _conversations(int userId) async {
   final rows = await _db.execute(
     Sql.named('''
       SELECT 
@@ -2131,46 +2151,56 @@ Future<Response> _handleGetConversations(Request request) async {
     });
   }
 
-  return _json(list);
+  return list;
+}
+
+Future<bool> _areFriends(int userId, int targetUserId) async {
+  final rows = await _db.execute(
+    Sql.named('''
+      SELECT 1 FROM friends
+      WHERE user_id = @me AND friend_id = @target AND status = 'accepted'
+    '''),
+    parameters: {'me': userId, 'target': targetUserId},
+  );
+  return rows.isNotEmpty;
 }
 
 Future<Response> _handleGetDirectMessages(
   Request request,
   String targetPlayerId,
 ) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   final targetUserId = await _getUserIdForPlayer(targetPlayerId);
   if (targetUserId == null) {
     return _json({'error': 'Teman tidak ditemukan'}, 404);
   }
 
+  if (!await _areFriends(userId, targetUserId)) {
+    return _json({'error': 'Chat hanya tersedia untuk teman.'}, 403);
+  }
+
+  // Gunakan satu snapshot agar pesan yang baru masuk tetap belum dibaca.
   final rows = await _db.execute(
     Sql.named('''
-      SELECT id, sender_id, receiver_id, message, is_read, created_at
+      WITH marked AS (
+        UPDATE direct_messages SET is_read = TRUE
+        WHERE sender_id = @target AND receiver_id = @me AND is_read = FALSE
+      )
+      SELECT id, sender_id, message, created_at
       FROM direct_messages
       WHERE (sender_id = @me AND receiver_id = @target)
          OR (sender_id = @target AND receiver_id = @me)
-      ORDER BY created_at ASC
+      ORDER BY created_at DESC, id DESC
       LIMIT 100
-    '''),
-    parameters: {'me': userId, 'target': targetUserId},
-  );
-
-  // Tandai pesan dari target sebagai terbaca
-  await _db.execute(
-    Sql.named('''
-      UPDATE direct_messages
-      SET is_read = TRUE
-      WHERE sender_id = @target AND receiver_id = @me AND is_read = FALSE
     '''),
     parameters: {'me': userId, 'target': targetUserId},
   );
 
   final myPlayerId = await _getPlayerIdForUser(userId);
 
-  final list = rows.map((r) {
+  final list = rows.reversed.map((r) {
     final m = r.toColumnMap();
     final senderId = m['sender_id'] as int;
     final isMe = senderId == userId;
@@ -2190,14 +2220,17 @@ Future<Response> _handleSendDirectMessage(
   Request request,
   String targetPlayerId,
 ) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   final targetUserId = await _getUserIdForPlayer(targetPlayerId);
   if (targetUserId == null) {
     return _json({'error': 'Teman tidak ditemukan'}, 404);
   }
 
+  if (!await _areFriends(userId, targetUserId)) {
+    return _json({'error': 'Chat hanya tersedia untuk teman.'}, 403);
+  }
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final text = (body['message'] as String?)?.trim();
   if (text == null || text.isEmpty) {
@@ -2230,8 +2263,8 @@ Future<Response> _handleSendDirectMessage(
 // ════════════════════════════════════════════════════════════
 
 Future<Response> _handleJoinCommunity(Request request) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final sport = body['sport'] as String?;
@@ -2252,8 +2285,8 @@ Future<Response> _handleJoinCommunity(Request request) async {
 }
 
 Future<Response> _handleLeaveCommunity(Request request) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
   final sport = body['sport'] as String?;
@@ -2273,8 +2306,8 @@ Future<Response> _handleLeaveCommunity(Request request) async {
 }
 
 Future<Response> _handleGetCommunities(Request request) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   final userCommRows = await _db.execute(
     Sql.named('SELECT sport FROM community_members WHERE user_id = @uid'),
@@ -2302,8 +2335,8 @@ Future<Response> _handleGetCommunities(Request request) async {
 // ════════════════════════════════════════════════════════════
 
 Future<Response> _handleFullSync(Request request) async {
-  var userId = _extractUserId(request);
-  userId ??= 1;
+  final userId = _extractUserId(request);
+  if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
 
   // Activities
   final actRows = await _db.execute(
@@ -2485,34 +2518,7 @@ Future<Response> _handleFullSync(Request request) async {
     }).toList();
   }
 
-  // Direct message conversations (unread and sorting info)
-  final conversationsList = <Map<String, dynamic>>[];
-  final convRows = await _db.execute(
-    Sql.named('''
-      SELECT 
-        CASE WHEN sender_id = @me THEN receiver_id ELSE sender_id END as other_user_id,
-        MAX(created_at) as last_time,
-        COUNT(CASE WHEN receiver_id = @me AND is_read = FALSE THEN 1 END) as unread_count
-      FROM direct_messages
-      WHERE sender_id = @me OR receiver_id = @me
-      GROUP BY other_user_id
-      ORDER BY last_time DESC
-    '''),
-    parameters: {'me': userId},
-  );
-  for (final r in convRows) {
-    final m = r.toColumnMap();
-    final otherUid = m['other_user_id'] as int;
-    final otherPid = await _getPlayerIdForUser(otherUid);
-    final lastTime = m['last_time'] as DateTime;
-    final unreadCount = (m['unread_count'] as num).toInt();
-
-    conversationsList.add({
-      'playerId': otherPid,
-      'lastMessageAt': lastTime.toUtc().toIso8601String(),
-      'unreadCount': unreadCount,
-    });
-  }
+  final conversationsList = await _conversations(userId);
 
   // Communities
   var communitiesList = <String>[];
@@ -2557,6 +2563,19 @@ Future<Response> _handleFullSync(Request request) async {
 // ROLE & ADMIN HANDLERS (Pertemuan 5: UC-12 to UC-15)
 // ════════════════════════════════════════════════════════════
 
+Handler _protectAdminRoutes(Handler next) {
+  return (request) async {
+    if (request.url.path.startsWith('api/admin/')) {
+      final userId = _extractUserId(request);
+      if (userId == null) return _json({'error': 'Login terlebih dahulu'}, 401);
+      if (!await _isAdminUser(userId)) {
+        return _json({'error': 'Akses khusus admin.'}, 403);
+      }
+    }
+    return next(request);
+  };
+}
+
 Future<Response> _handleSwitchRole(Request request) async {
   try {
     final userId = _extractUserId(request);
@@ -2565,8 +2584,11 @@ Future<Response> _handleSwitchRole(Request request) async {
     }
     final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
     final newRole = (body['role'] as String?)?.trim().toLowerCase();
-    if (newRole == null || !['pemain', 'pemilik', 'admin'].contains(newRole)) {
-      return _json({'error': 'Peran tidak valid. Pilihan: pemain, pemilik, admin.'}, 400);
+    if (newRole == 'admin') {
+      return _json({'error': 'Peran admin hanya dapat diberikan oleh pengelola.'}, 403);
+    }
+    if (newRole != 'pemain' && newRole != 'pemilik') {
+      return _json({'error': 'Peran tidak valid. Pilihan: pemain, pemilik.'}, 400);
     }
     await _db.execute(
       Sql.named('UPDATE users SET role = @role WHERE id = @uid'),
